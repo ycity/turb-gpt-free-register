@@ -50,6 +50,7 @@ __pycache__/
 cache/roxy-assets/
 cache/sentinel-sdk/
 cache/mailcode/
+cache/cloak-profiles/
 
 # 历史调试输出（_xxx.out / _xxx_dump.html）
 tools/_*.out
