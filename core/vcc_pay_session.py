@@ -224,17 +224,35 @@ def _schedule_plan_check(sess: PaySession, cfg: Any) -> None:
         try:
             if delay:
                 time.sleep(delay)
+            note_decline = True   # 验证走完且确认仍 free 才记；确认自身异常不记
             try:
                 effective = _verify_payment_effective(sess, account_id)
             except Exception as exc:  # noqa: BLE001 - 确认失败不炸线程，按未生效保守回滚
                 logger.warning("[pay-session] %s 支付确认异常（按未生效回滚）：%s: %s",
                                sess.sid, type(exc).__name__, str(exc)[:160])
                 effective = False
+                note_decline = False
             if not effective:
-                _rollback_payment_records(sess)
+                # 只有正常验证完仍 free 才计数+登记重订；确认环节自身异常时不记——
+                # 可能是激活延迟，重订会重复扣款（见 _rollback_payment_records）
+                _rollback_payment_records(sess, note_decline=note_decline)
             else:
                 logger.info("[pay-session] %s 支付确认完成：账号 #%s 套餐已生效",
                             sess.sid, account_id)
+                try:
+                    # 任何一笔支付确认生效都把连续重订计数清零重新起算
+                    from core.auto_subscribe_scheduler import reset_retry_attempts
+                    reset_retry_attempts()
+                except Exception:  # noqa: BLE001
+                    logger.debug("[pay-session] %s 重置重订计数失败", sess.sid,
+                                 exc_info=True)
+                try:
+                    # 卡的成功订阅计数（卡池页展示用），静默拒付的不算
+                    from core.auto_subscribe_scheduler import record_card_success
+                    record_card_success(getattr(sess, "card_mask", ""))
+                except Exception:  # noqa: BLE001
+                    logger.debug("[pay-session] %s 记录卡成功订阅数失败", sess.sid,
+                                 exc_info=True)
         finally:
             with _plan_check_lock:
                 _PENDING_PLAN_CHECKS.pop(account_id, None)
@@ -289,15 +307,40 @@ def _verify_payment_effective(sess: PaySession, account_id: int) -> bool:
     return False
 
 
-def _rollback_payment_records(sess: PaySession) -> None:
+def _rollback_payment_records(sess: PaySession, *, note_decline: bool = True) -> None:
     """套餐确认失败：回滚 paid_at/卡标签/优惠码，会话翻成 failed。
 
     只回滚登记，不动 VCC 卡——钱扣没扣以卡交易流水为准，人工核对。
+
+    note_decline=True（验证确认为未生效）时顺带：
+      - 卡尾静默拒付计数 +1，同卡累计 2 次自动拉黑（record_card_decline）
+      - 账号登记待重订，下个整点优先重订并排除这张卡（mark_retry）
+    note_decline=False（确认环节自身异常，没验证到结果）时跳过这两步：
+    卡可能是冤枉的，更不能贸然重订——万一是激活延迟、钱其实扣了，
+    自动再订一单就是重复扣款。
     """
     account_id = int(sess.account_id or 0)
     logger.error("[pay-session] %s 支付疑似未生效：账号 #%s 连续 %d 轮套餐仍 free，"
                  "回滚支付登记（paid_at/卡标签/优惠码）；请到 VCC 后台核对卡交易",
                  sess.sid, account_id, _VERIFY_POLL_ROUNDS)
+    if note_decline:
+        tail = "".join(ch for ch in str(getattr(sess, "card_mask", "") or "")
+                       if ch.isdigit())[-4:]
+        if tail:
+            try:
+                from core.auto_subscribe_scheduler import record_card_decline
+                if record_card_decline(tail):
+                    logger.error("[pay-session] %s 卡尾 %s 因累计静默拒付被自动拉黑",
+                                 sess.sid, tail)
+            except Exception:  # noqa: BLE001 - 拉黑记不上不影响回滚主流程
+                logger.warning("[pay-session] %s 记录卡拒付计数失败", sess.sid,
+                               exc_info=True)
+        try:
+            from core.auto_subscribe_scheduler import mark_retry
+            mark_retry(account_id, tail)
+        except Exception:  # noqa: BLE001
+            logger.warning("[pay-session] %s 登记待重订失败", sess.sid,
+                           exc_info=True)
     try:
         from core import db
         db.clear_account_payment(account_id)
@@ -1011,6 +1054,12 @@ def _wait_and_submit(page, sess, cfg, client, card_id, out_dir,
                                         submit_sel=sel_submit)
                 _shoot(page, sess)
                 continue
+            # 自动订阅无人值守模式（VCC_AUTO_CONFIRM=True）：无人点击验证码，
+            # 落入人工接管会卡满 45 分钟并让调度器 30 分钟超时误占整点（2026-11-27 20:00 事故）。
+            if bool(getattr(cfg, "VCC_AUTO_CONFIRM", False)):
+                _touch(sess, state=ST_FAILED,
+                       message="自动打码失败（自动订阅无人值守，不等待人工接管）")
+                return
             if not getattr(cfg, "VCC_REMOTE_CONTROL", True):
                 _touch(sess, state=ST_FAILED,
                        message="页面要求人机验证，但远程交互未开启，无法完成")
@@ -1027,6 +1076,8 @@ def _wait_and_submit(page, sess, cfg, client, card_id, out_dir,
 
         if outcome == "challenge" and getattr(cfg, "VCC_3DS_ENABLED", True):
             _handle_3ds_interactive(page, sess, cfg, client, card_id)
+            if sess.state in _TERMINAL:
+                return
             try:
                 page.wait_for_timeout(5000)
             except Exception:  # noqa: BLE001
@@ -1037,9 +1088,40 @@ def _wait_and_submit(page, sess, cfg, client, card_id, out_dir,
                    message="提交后页面长时间停在处理中，结果未知；"
                            "请到 VCC 后台核对该卡是否产生扣款，不要重复提交")
             return
+        elif outcome == "captcha":
+            # 2026-11-27 22:00 事故：连续 3 轮打码后仍停在 captcha，漏判会因页面
+            # 无报错文案掉进 else 误判 ST_DONE 并占掉整点。
+            _touch(sess, state=ST_FAILED,
+                   message="人机验证连续 3 轮未通过，支付未完成")
+            return
 
         err = page_error(page)
         if err:
+            if _is_offer_rejected(err):
+                # 优惠在确认支付时被拒：原地弹窗、不跳转、不扣款、码没消耗。以前不认
+                # 它，会掉进下面的"已提交"分支去等套餐确认，3 分半后记成静默拒付、
+                # 冤枉卡（2026-12-02）。按账号计数供人判断，卡不记、重订不登记。
+                try:
+                    from core.auto_subscribe_scheduler import record_offer_rejection
+                    record_offer_rejection(getattr(sess, "account_id", 0))
+                except Exception:  # noqa: BLE001 - 记不上不影响判失败
+                    logger.debug("[pay-session] %s 记录账号优惠被拒失败", sess.sid,
+                                 exc_info=True)
+                logger.error("[pay-session] %s 优惠码在确认支付时被拒（账号 #%s）；"
+                             "未扣款、码未被消耗，不记卡拒付",
+                             sess.sid, getattr(sess, "account_id", "?"))
+                _touch(sess, state=ST_FAILED,
+                       message="优惠码在确认支付时被拒（This offer can't be applied）："
+                               "未扣款、码未消耗；疑似该账号不符合优惠条件")
+                return
+            # OpenAI 风控拦截是卡级的：被拦过的卡此后再没通过过（2026-12-06 复盘
+            # 161 次提交），当场把这张卡隔离，后面的重试不再选它。
+            try:
+                from core.auto_subscribe_scheduler import record_card_block
+                record_card_block(getattr(sess, "card_mask", ""), err)
+            except Exception:  # noqa: BLE001 - 记不上不影响判失败
+                logger.debug("[pay-session] %s 记录烧卡隔离失败", sess.sid,
+                             exc_info=True)
             _touch(sess, state=ST_FAILED, message=f"提交后页面报错：{err}")
         else:
             # 页面无报错只是消极证据（#150 教训：提交没生效时也没有报错
@@ -1054,6 +1136,12 @@ def _wait_and_submit(page, sess, cfg, client, card_id, out_dir,
 
     if sess.state not in _TERMINAL:
         _touch(sess, state=ST_FAILED, message=f"等待确认超时（{int(timeout)}秒），未提交")
+
+
+def _is_offer_rejected(err: str) -> bool:
+    """页面报错文案是不是"优惠在确认支付时被拒"（This offer can’t be applied）。"""
+    low = str(err or "").lower()
+    return "without the offer" in low or "be applied" in low
 
 
 def read_total_safe(page) -> tuple[str, float | None]:
@@ -1463,6 +1551,10 @@ def _handle_3ds_interactive(page, sess, cfg, client, card_id) -> None:
                 logger.debug("[pay-session] 轮询验证码失败：%s", exc)
 
         if not code:
+            if bool(getattr(cfg, "VCC_AUTO_CONFIRM", False)):
+                _touch(sess, state=ST_FAILED,
+                       message="未能自动取到 3DS 验证码（自动订阅无人值守，不等待人工输入）")
+                return
             # 兜底：让人看截图手输
             _touch(sess, state=ST_AWAITING_OTP,
                    message="未能自动取到 3DS 验证码，请查看截图后手动输入")

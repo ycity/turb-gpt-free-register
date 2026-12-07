@@ -31,7 +31,8 @@ _TZ = datetime.timezone(datetime.timedelta(hours=8))
 class HoursTest(unittest.TestCase):
     def test_default_hours(self):
         with patch.object(sched, "_cfg", lambda n, d: d):
-            self.assertEqual(sched._hours(), [0, 10, 12, 14, 16, 18, 20, 22])
+            self.assertEqual(sched._hours(),
+                             [0, 1, 9, 10, 12, 14, 16, 18, 20, 22])
 
     def test_parses_comma_string(self):
         with patch.object(sched, "_cfg", lambda n, d: "9, 13 ,21"):
@@ -426,9 +427,11 @@ class AddressMismatchTest(unittest.TestCase):
 
 
 class CardUsageTest(unittest.TestCase):
-    """卡使用次数统计 + 均衡选卡。
+    """卡使用次数统计 + 选卡策略。
 
-    需求：随机选卡时从使用次数最少的几张里选，保证每张卡用得均衡。
+    需求（2026-11-28 改版）：账户余额充足时从非黑名单卡里纯随机抽一张，
+    不再按使用次数均衡；低余额时的"优先充足卡"策略见
+    test_low_balance_card_pick.py。
     """
 
     def _card(self, tail, bal=50.0):
@@ -471,39 +474,40 @@ class CardUsageTest(unittest.TestCase):
             sched.note_card_used("")
         sm.assert_not_called()
 
-    def test_picks_least_used(self):
+    def test_random_pick_ignores_usage(self):
+        """min_balance=0（余额充足）时纯随机：候选里每张卡都可能被抽中。"""
         cards = [self._card("1111"), self._card("2222"), self._card("3333")]
         with patch.object(sched, "card_usage",
                           return_value={"1111": 5, "2222": 5, "3333": 0}):
-            got = sched._pick_balanced(cards)
-        self.assertTrue(got["cardNoMask"].endswith("3333"))
+            seen = {sched._pick_card(cards)["cardNoMask"] for _ in range(60)}
+        self.assertEqual(seen, {"537872****1111", "537872****2222",
+                                "537872****3333"})
 
-    def test_random_within_lowest_tier(self):
-        """最低档有多张时要随机，不能固定轮转（固定顺序易被识别）。"""
+    def test_most_used_card_can_be_picked(self):
+        """纯随机不设档：旧均衡策略会把高频卡排除在外，现在不会。"""
         cards = [self._card("1111"), self._card("2222"), self._card("3333")]
         with patch.object(sched, "card_usage",
                           return_value={"1111": 0, "2222": 0, "3333": 9}):
-            seen = {sched._pick_balanced(cards)["cardNoMask"] for _ in range(40)}
-        self.assertEqual(len(seen), 2, "应在两张最少用的之间随机")
-        self.assertNotIn("537872****3333", seen, "用得最多的不该被选中")
+            seen = {sched._pick_card(cards)["cardNoMask"] for _ in range(60)}
+        self.assertIn("537872****3333", seen, "用得最多的也应有机会被选中")
 
-    def test_unused_card_wins(self):
-        """从没用过的卡（计数里没有）算 0 次，优先选。"""
+    def test_unused_card_has_no_priority(self):
+        """0 次的卡没有优先权：分档均衡只在低余额优先模式里保留。"""
         cards = [self._card("1111"), self._card("7777")]
         with patch.object(sched, "card_usage", return_value={"1111": 3}):
-            got = sched._pick_balanced(cards)
-        self.assertTrue(got["cardNoMask"].endswith("7777"))
+            seen = {sched._pick_card(cards)["cardNoMask"] for _ in range(60)}
+        self.assertEqual(seen, {"537872****1111", "537872****7777"})
 
     def test_all_equal_picks_any(self):
         cards = [self._card("1111"), self._card("2222")]
         with patch.object(sched, "card_usage", return_value={}):
-            got = sched._pick_balanced(cards)
+            got = sched._pick_card(cards)
         self.assertIn(got["cardNoMask"][-4:], ("1111", "2222"))
 
     def test_used_in_selection(self):
         import inspect
         src = inspect.getsource(sched.start_subscription)
-        self.assertIn("_pick_balanced(usable)", src)
+        self.assertIn("_pick_card(usable, min_balance=prefer_min_balance)", src)
 
     def test_counted_only_after_session_starts(self):
         """前面任何一步失败都不该占配额，否则会把好卡挤到高档去。"""
@@ -550,10 +554,22 @@ class CardBlacklistTest(unittest.TestCase):
         from config import auto_subscribe as cfg
         self.assertIn("8361", cfg.AUTO_SUBSCRIBE_CARD_BLACKLIST)
 
-    def test_blacklist_covers_both_cards(self):
+    def test_default_blocks_5762(self):
+        """5762 是用户点名要拉黑的卡。"""
+        from config import auto_subscribe as cfg
+        self.assertIn("5762", cfg.AUTO_SUBSCRIBE_CARD_BLACKLIST)
+
+    def test_default_does_not_block_released_cards(self):
+        """1090 / 0548 当时的"静默拒付"经 2026-12-02 实证是优惠被拒弹窗（账号级、
+        与卡无关），已放回卡池，默认黑名单不再包含它们。"""
+        from config import auto_subscribe as cfg
+        self.assertNotIn("1090", cfg.AUTO_SUBSCRIBE_CARD_BLACKLIST)
+        self.assertNotIn("0548", cfg.AUTO_SUBSCRIBE_CARD_BLACKLIST)
+
+    def test_blacklist_covers_all_default_cards(self):
         from config import auto_subscribe as cfg
         tails = sched._card_blacklist()
-        self.assertEqual(tails, {"5931", "8361"})
+        self.assertEqual(tails, {"5931", "8361", "5762"})
 
     def test_blacklist_applied_in_selection(self):
         import inspect
@@ -1094,6 +1110,57 @@ class PayResultFeedbackTest(unittest.TestCase):
         self.assertIn("out.append", src)
         start_src = inspect.getsource(sched.start_subscription)
         self.assertIn("extra_proxies=pay_proxies[1:]", start_src)
+
+    def test_timeout_in_awaiting_human_cancels_and_returns_false(self):
+        """等待超时且会话仍停在 awaiting_human 时，绝不能返回 ok=True 占掉整点。"""
+        import types
+        from core.vcc_pay_session import ST_AWAITING_HUMAN
+
+        sess = types.SimpleNamespace(sid="s-hum", state=ST_AWAITING_HUMAN,
+                                     message="等待人工", gate_error="")
+        client = MagicMock()
+        client.list_cards.return_value = [
+            {"cardId": "c1", "cardNoMask": "537872****1111",
+             "balance": 30.0, "cardStatus": "ACTIVE"},
+        ]
+        client.account_balance.return_value = 50.0
+        cfg = types.SimpleNamespace(
+            VCC_1024PROXY_MINUTES=90, VCC_FUNDING_USD=18.0,
+            VCC_AUTO_RECHARGE=True, VCC_RECHARGE_AMOUNT=20.0,
+            VCC_CARD_ID="", VCC_MAX_CHARGE=0.0, VCC_EXPECTED_CURRENCY="",
+            VCC_AUTO_CONFIRM=False,
+        )
+        cfg_map = {
+            "AUTO_SUBSCRIBE_COUNTRY": "EG",
+            "AUTO_SUBSCRIBE_MAX_AMOUNT": 920.0,
+            "AUTO_SUBSCRIBE_CARD_BLACKLIST": "",
+            "AUTO_SUBSCRIBE_LOW_BALANCE_USD": 18.0,
+            "AUTO_SUBSCRIBE_PAY_WAIT_SEC": 0.01,
+        }
+        with patch.object(sched, "_vcc_cfg", return_value=cfg), \
+             patch.object(sched, "_cfg", side_effect=lambda k, d=None: cfg_map.get(k, d)), \
+             patch.object(sched, "card_usage", return_value={}), \
+             patch.object(sched, "note_card_used"), \
+             patch.object(sched, "_addr_is_payable", return_value=True), \
+             patch.object(sched, "_verified_proxies_in_country", return_value=["http://1.1.1.1:1"]), \
+             patch("core.db.get_account", return_value={"id": 10, "email": "a@t", "access_token": "tok"}), \
+             patch("core.db.update_account_team_checkout"), \
+             patch("core.team_checkout_service.claim_next_promo_code", return_value={"id": 1, "code": "P1"}), \
+             patch("core.team_checkout_service.release_promo_code") as rel_promo, \
+             patch("core.team_checkout_service.fetch_1024proxy_ips", return_value=["1.1.1.1:1"]), \
+             patch("core.vcc_client.build_client_from_config", return_value=client), \
+             patch("core.vcc_funds.ensure_funds", return_value=types.SimpleNamespace(recharged=0.0)), \
+             patch("core.vcc_funds.required_usd", return_value=18.0), \
+             patch("core.team_checkout_service.generate_team_checkout_link",
+                   return_value={"ok": True, "url": "https://chatgpt.com/checkout/openai_llc/oaics_1",
+                                 "seats": 1, "promo_used": "P1", "proxy_used": "http://1.1.1.1:1"}), \
+             patch("core.vcc_pay_session.start_session", return_value=sess), \
+             patch("core.vcc_pay_session.send_command") as send_cmd, \
+             patch.object(sched.time, "sleep"):
+            res = sched.start_subscription(10)
+        self.assertFalse(res["ok"])
+        send_cmd.assert_called_once_with("s-hum", "cancel")
+        rel_promo.assert_called_once()
 
 
 if __name__ == "__main__":

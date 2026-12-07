@@ -122,7 +122,10 @@ class GeoCacheResilienceTest(unittest.TestCase):
             def close(self):
                 pass
 
-        with patch("core.session.BrowserSession", LiveProbeSession):
+        # 本用例只验地理缓存；Stripe 连通性检查另有测试（test_auto_sub_stripe_probe），
+        # 这里一律按可用，免得单测真的去连 Stripe
+        with patch("core.session.BrowserSession", LiveProbeSession), \
+             patch.object(sched, "_stripe_reachable", return_value=(True, "")):
             got = sched._verified_proxies_in_country([p_dead, p_live], "EG")
         self.assertEqual(got, [p_live], "已断气的缓存出口不应通过实时验证")
         self.assertEqual(probed, [p_dead, p_live])

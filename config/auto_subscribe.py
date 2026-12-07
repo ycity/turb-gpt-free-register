@@ -21,7 +21,7 @@ AUTO_SUBSCRIBE_ENABLED = False
 #
 # 写成字符串而不是列表：.env 覆盖只支持 bool/int/float/str/多行列表，
 # 没有整数列表类型；逗号分隔最直观，解析时会忽略空白和非法值。
-AUTO_SUBSCRIBE_HOURS = "0,10,12,14,16,18,20,22"
+AUTO_SUBSCRIBE_HOURS = "0,1,9,10,12,14,16,18,20,22"
 
 # 结算国家。出口国家必须和结算货币同区，否则 Stripe 直接拒付
 #（实测 EGP 账单配美国卡会被发卡行拒）。
@@ -50,13 +50,17 @@ AUTO_SUBSCRIBE_WORKSPACE = "MyTeam"
 # 5931：用户点名拉黑（余额 0.01，且用于换卡功能验证）。
 # 8361：2026-11-18 #110 用它付款被 Stripe 拒（"Payment was not approved"），
 #       余额 23.36 充足、出口也是 EG，仍被拒 → 判定该卡已被 Stripe 风控标记。
-AUTO_SUBSCRIBE_CARD_BLACKLIST = "5931,8361"
+# 5762：2026-11-27 用户点名拉黑。
+# 1090 / 0548：2026-11-30 #243、2026-12-01 #81 当时的"静默拒付"经 2026-12-02 20:00 槽
+#       实证是优惠被拒弹窗（账号级、未扣款，生产当时识别不了），与卡无关，已放回卡池。
+AUTO_SUBSCRIBE_CARD_BLACKLIST = "5931,8361,5762"
 
 # 账户低余额阈值（USD）。
 #
-# 当 VCC 账户可用余额低于该值时（账户已不足以给低余额卡充值），选卡策略从
-# "全量卡均衡"切换为"优先从卡内余额充足（>= 该值）的卡里挑使用次数最少的"；
-# 账户余额 >= 该值时仍按全量卡均衡选卡，保持单卡用量分散。
+# 当 VCC 账户可用余额低于"低余额触发门槛"时，选卡策略从"非黑名单卡纯随机抽"
+# 切换为"优先从卡内余额充足（>= 本阈值）的卡里挑使用次数最少的"；
+# 触发门槛取 max(本阈值, VCC_RECHARGE_AMOUNT)（默认 max(18, 20) = 20 USD），
+# 避免账户落在 [18, 20) 死区时既不选充足卡、又充不起单次 20 USD 充值。
 # 设为 0 表示关闭该策略。
 AUTO_SUBSCRIBE_LOW_BALANCE_USD = 18.0
 
@@ -69,6 +73,29 @@ AUTO_SUBSCRIBE_POLL_INTERVAL = 60.0
 # 就等于每分钟重新发起一次——每次都要拉出口、提链、登录，白烧流量。
 # 15 分钟 ≈ 熔断冷却时长，风控解除通常也在这个量级。
 AUTO_SUBSCRIBE_RETRY_INTERVAL_MIN = 15
+
+# 风控熔断：同一计划小时内被 "payment was not approved"（OpenAI confirm 返回
+# blocked）拦满这么多次，就占掉整点不再重试，下个整点再来。
+#
+# 2026-12-06：出口被标记后 15 分钟重试 × 每轮 3 个候选没有上限，一个整点
+# 最多 12 次真实提交全喂给风控。风控拦截换号换卡都没用，连试只会加重。
+# 发卡行拒付不计入。设为 0 关闭熔断。
+AUTO_SUBSCRIBE_RISK_BLOCK_LIMIT = 2
+
+# 烧卡隔离：一张卡被 "payment was not approved" 拦过一次，就这么多天内不参与选卡。
+#
+# 2026-12-06 复盘 161 次提交：被拦过的卡此后 44 次重试 0 次成功，从没被拦过
+# 的卡 95% 通过，且与账号、出口、登录方式无关——再拿同一张卡试只会多烧号。
+# 到期自动放回（没人知道会不会恢复）。设为 0 永久隔离。
+AUTO_SUBSCRIBE_CARD_BLOCK_DAYS = 30.0
+
+# 验出口时顺手确认取得到 Stripe 脚本，取不到的出口跳过。
+#
+# 结账页要靠 js.stripe.com 挂载支付表单。2026-12-06 实测部分埃及出口对
+# chatgpt.com 一切正常，对 *.stripe.com 的 TLS 握手却被线路破坏，页面只会
+# 显示 "Unable to load payment form"。只验国家会选中这种出口，整轮白费。
+# 每个落区出口多花约 1～10 秒。设为 False 关闭。
+AUTO_SUBSCRIBE_VERIFY_STRIPE = True
 
 # 同步等支付结果的上限（秒）。各等待环节自身都有超时（会话级 900s），
 # 这里只是兜底：超过就按"已发起、结果未知"返回，不无限阻塞调度线程。
@@ -85,5 +112,8 @@ apply_env_overrides(globals(), {
     'AUTO_SUBSCRIBE_LOW_BALANCE_USD': 'float',
     'AUTO_SUBSCRIBE_POLL_INTERVAL': 'float',
     'AUTO_SUBSCRIBE_RETRY_INTERVAL_MIN': 'int',
+    'AUTO_SUBSCRIBE_RISK_BLOCK_LIMIT': 'int',
+    'AUTO_SUBSCRIBE_CARD_BLOCK_DAYS': 'float',
+    'AUTO_SUBSCRIBE_VERIFY_STRIPE': 'bool',
     'AUTO_SUBSCRIBE_PAY_WAIT_SEC': 'float',
 })

@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""账户低余额（< 18 USD）时的选卡优先策略测试。
+"""订阅选卡策略测试。
 
-需求：
-  订阅时，如果 VCC 账户余额低于 18 USD，选卡应优先从余额充足（>= 18 USD）
-  的卡片里选择；在这些余额充足的卡片里，再选择使用次数最少的。
-  账户余额 >= 18 USD 时保持原有全量均衡策略，分散单卡用量。
+需求（2026-11-28 改版）：
+  VCC 账户余额充足（>= max(18, 单次充值额)）时：从非黑名单卡里纯随机抽一张，
+  不再按使用次数均衡。
+  账户余额低于阈值时：优先从余额充足（>= 18 USD）的卡片里选使用次数最少的。
 """
 from __future__ import annotations
 
@@ -83,7 +83,7 @@ class ConfigAndHelpersTest(unittest.TestCase):
         self.assertEqual(st["low_balance_threshold_usd"], sched._low_balance_threshold())
 
 
-class PickBalancedLowBalanceTest(unittest.TestCase):
+class PickCardLowBalanceTest(unittest.TestCase):
     def test_prefers_sufficient_cards_over_unused_low_balance_card(self):
         """账户低余额时：哪怕低余额卡用过 0 次，也必须优先选余额 >= 18 且使用最少的卡。"""
         cards = [
@@ -94,7 +94,7 @@ class PickBalancedLowBalanceTest(unittest.TestCase):
         usage = {"1111": 0, "2222": 5, "3333": 2}
         with patch.object(sched, "card_usage", return_value=usage):
             for _ in range(20):
-                got = sched._pick_balanced(cards, min_balance=18.0)
+                got = sched._pick_card(cards, min_balance=18.0)
                 self.assertEqual(got["cardId"], "cid-3333")
 
     def test_random_within_lowest_tier_of_sufficient_cards(self):
@@ -107,7 +107,7 @@ class PickBalancedLowBalanceTest(unittest.TestCase):
         ]
         usage = {"1111": 0, "2222": 1, "3333": 1, "4444": 4}
         with patch.object(sched, "card_usage", return_value=usage):
-            seen = {sched._pick_balanced(cards, min_balance=18.0)["cardId"]
+            seen = {sched._pick_card(cards, min_balance=18.0)["cardId"]
                     for _ in range(50)}
         self.assertEqual(seen, {"cid-2222", "cid-3333"})
 
@@ -118,7 +118,7 @@ class PickBalancedLowBalanceTest(unittest.TestCase):
             _card("2222", 18.00),  # 充足，3 次 -> 应选中
         ]
         with patch.object(sched, "card_usage", return_value={"1111": 0, "2222": 3}):
-            got = sched._pick_balanced(cards, min_balance=18.0)
+            got = sched._pick_card(cards, min_balance=18.0)
         self.assertEqual(got["cardId"], "cid-2222")
 
     def test_falls_back_when_no_card_has_sufficient_balance(self):
@@ -128,18 +128,19 @@ class PickBalancedLowBalanceTest(unittest.TestCase):
             _card("2222", 5.00),   # 使用 1 次 -> 应选中
         ]
         with patch.object(sched, "card_usage", return_value={"1111": 4, "2222": 1}):
-            got = sched._pick_balanced(cards, min_balance=18.0)
+            got = sched._pick_card(cards, min_balance=18.0)
         self.assertEqual(got["cardId"], "cid-2222")
 
-    def test_normal_mode_ignores_card_balance(self):
-        """min_balance=0（账户余额充足）时不按余额筛，纯按使用次数最少选。"""
+    def test_normal_mode_picks_randomly_ignoring_balance(self):
+        """min_balance=0（账户余额充足）时不按余额/次数筛，纯随机抽，低余额卡也可能中。"""
         cards = [
-            _card("1111", 2.00),   # 使用 0 次 -> 应选中
+            _card("1111", 2.00),   # 使用 0 次
             _card("2222", 50.00),  # 使用 3 次
         ]
         with patch.object(sched, "card_usage", return_value={"1111": 0, "2222": 3}):
-            got = sched._pick_balanced(cards, min_balance=0.0)
-        self.assertEqual(got["cardId"], "cid-1111")
+            seen = {sched._pick_card(cards, min_balance=0.0)["cardId"]
+                    for _ in range(60)}
+        self.assertEqual(seen, {"cid-1111", "cid-2222"})
 
 
 class StartSubscriptionLowBalanceIntegrationTest(unittest.TestCase):
@@ -221,20 +222,40 @@ class StartSubscriptionLowBalanceIntegrationTest(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(chosen, ["cid-3333"])
 
-    def test_sufficient_account_balance_uses_normal_balanced_selection(self):
-        """账户余额 >= 18 USD（含刚好 18.0）时，不按卡余额筛，选使用最少的卡。"""
+    def test_sufficient_account_balance_picks_randomly_from_usable(self):
+        """账户余额 >= max(18, VCC_RECHARGE_AMOUNT=20) 时，不按卡余额/次数筛，
+        从非黑名单候选里随机抽（两张都有可能中）。"""
         cards = [
-            _card("1111", 4.00),   # 使用 0 次 -> 应选中
+            _card("1111", 4.00),   # 使用 0 次
             _card("2222", 35.00),  # 使用 2 次
         ]
-        for acct_bal in (18.0, 50.0):
+        for acct_bal in (20.0, 50.0):
             res, chosen, _ = self._run_start(
                 cards=cards,
                 usage={"1111": 0, "2222": 2},
                 acct_bal=acct_bal,
             )
             self.assertTrue(res["ok"])
-            self.assertEqual(chosen, ["cid-1111"], f"acct_bal={acct_bal}")
+            self.assertEqual(len(chosen), 1, f"acct_bal={acct_bal}")
+            self.assertIn(chosen[0], {"cid-1111", "cid-2222"},
+                          f"acct_bal={acct_bal}")
+
+    def test_dead_zone_between_threshold_and_recharge_amount_prefers_sufficient_cards(self):
+        """2026-11-28 00:00 事故回归：账户余额 18.94 USD 落在 [18, 20) 死区，
+        账户充不起 20 USD，必须优先选卡内 >= 18 USD（含 19.00）且使用次数最少的卡。"""
+        cards = [
+            _card("1111", 11.16),  # 不足 18，使用 0 次
+            _card("2222", 19.00),  # 充足（>= 18，无需充值），使用 2 次 -> 应选中
+            _card("3333", 28.30),  # 充足，使用 4 次
+        ]
+        for acct_bal in (18.0, 18.94, 19.99):
+            res, chosen, _ = self._run_start(
+                cards=cards,
+                usage={"1111": 0, "2222": 2, "3333": 4},
+                acct_bal=acct_bal,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(chosen, ["cid-2222"], f"acct_bal={acct_bal}")
 
     def test_bad_address_retries_next_sufficient_card_before_low_balance_card(self):
         """第一张充足卡地址不可用时，必须继续试下一张充足卡，而不是跳去低余额卡。"""
@@ -276,9 +297,9 @@ class StartSubscriptionLowBalanceIntegrationTest(unittest.TestCase):
         self.assertEqual(chosen, ["cid-1111"])
 
     def test_account_balance_error_falls_back_gracefully(self):
-        """查账户余额失败不能导致订阅崩溃，应回退默认均衡选卡。"""
+        """查账户余额失败不能导致订阅崩溃，应回退随机选卡。"""
         cards = [
-            _card("1111", 3.00),   # 使用 0 次 -> 回退默认选卡应选它
+            _card("1111", 3.00),   # 使用 0 次
             _card("2222", 30.00),  # 使用 3 次
         ]
         res, chosen, _ = self._run_start(
@@ -287,7 +308,8 @@ class StartSubscriptionLowBalanceIntegrationTest(unittest.TestCase):
             acct_bal=VccError("API 500"),
         )
         self.assertTrue(res["ok"])
-        self.assertEqual(chosen, ["cid-1111"])
+        self.assertEqual(len(chosen), 1)
+        self.assertIn(chosen[0], {"cid-1111", "cid-2222"})
 
     def test_threshold_zero_disables_account_balance_check(self):
         cards = [
@@ -301,7 +323,8 @@ class StartSubscriptionLowBalanceIntegrationTest(unittest.TestCase):
             threshold=0.0,
         )
         self.assertTrue(res["ok"])
-        self.assertEqual(chosen, ["cid-1111"])
+        self.assertEqual(len(chosen), 1)
+        self.assertIn(chosen[0], {"cid-1111", "cid-2222"})
         client.account_balance.assert_not_called()
 
 
@@ -322,10 +345,24 @@ class PickForPaymentHelperTest(unittest.TestCase):
             picked = sched.pick_vcc_card_for_payment(client)
         self.assertEqual(picked["cardId"], "cid-3333")
 
-    def test_normal_balance_picks_least_used_overall(self):
+    def test_dead_zone_balance_prefers_sufficient_card_in_payment_helper(self):
         client = MagicMock()
         client.list_cards.return_value = [
-            _card("1111", 5.0),   # 0 次 -> 选中
+            _card("1111", 11.16),  # 0 次，需充值 20 USD
+            _card("2222", 19.00),  # 2 次，够付无需充值 -> 应选中
+        ]
+        client.account_balance.return_value = 18.94
+        with patch.object(sched, "_cfg", side_effect=lambda k, d=None: {
+            "AUTO_SUBSCRIBE_CARD_BLACKLIST": "",
+            "AUTO_SUBSCRIBE_LOW_BALANCE_USD": 18.0,
+        }.get(k, d)), patch.object(sched, "card_usage", return_value={"1111": 0, "2222": 2}):
+            picked = sched.pick_vcc_card_for_payment(client)
+        self.assertEqual(picked["cardId"], "cid-2222")
+
+    def test_normal_balance_picks_randomly(self):
+        client = MagicMock()
+        client.list_cards.return_value = [
+            _card("1111", 5.0),   # 0 次
             _card("2222", 28.0),  # 2 次
         ]
         client.account_balance.return_value = 25.0
@@ -333,8 +370,9 @@ class PickForPaymentHelperTest(unittest.TestCase):
             "AUTO_SUBSCRIBE_CARD_BLACKLIST": "",
             "AUTO_SUBSCRIBE_LOW_BALANCE_USD": 18.0,
         }.get(k, d)), patch.object(sched, "card_usage", return_value={"1111": 0, "2222": 2}):
-            picked = sched.pick_vcc_card_for_payment(client)
-        self.assertEqual(picked["cardId"], "cid-1111")
+            seen = {sched.pick_vcc_card_for_payment(client)["cardId"]
+                    for _ in range(40)}
+        self.assertEqual(seen, {"cid-1111", "cid-2222"})
 
 
 class WebUiWiringTest(unittest.TestCase):

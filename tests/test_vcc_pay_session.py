@@ -264,6 +264,124 @@ class WaitAndSubmitTest(unittest.TestCase):
         self.assertEqual(sess.state, ps.ST_FAILED)
         self.assertIn("超时", sess.message)
 
+    def test_captcha_still_active_after_3_rounds_marks_failed_not_done(self):
+        """2026-11-27 22:00 事故回归：连续 3 轮打码后仍停在 captcha，必须判 ST_FAILED，
+        绝不能落入 else 误标 ST_DONE 并登记支付。"""
+        from unittest.mock import patch
+
+        sess = ps.PaySession(sid="cap3", account_id=1,
+                             state=ps.ST_AWAITING_CONFIRM)
+        page = self.FakePage()
+        ps.read_total_safe = lambda _p: ("EGP", 920.0)
+        with patch.object(ps, "_wait_settled", return_value="captcha"), \
+             patch.object(ps, "_try_solve_captcha", return_value=True) as solve_mock, \
+             patch.object(ps, "_record_promo") as rec_promo, \
+             patch.object(ps, "_record_paid_at") as rec_paid, \
+             patch.object(ps, "_schedule_plan_check") as sched_plan:
+            t = self._run(sess, page, _cfg(VCC_AUTO_CONFIRM=True), amount=920.0)
+            t.join(timeout=5)
+        self.assertEqual(solve_mock.call_count, 3)
+        self.assertEqual(sess.state, ps.ST_FAILED)
+        self.assertIn("人机验证", sess.message)
+        rec_promo.assert_not_called()
+        rec_paid.assert_not_called()
+        sched_plan.assert_not_called()
+
+    def test_auto_confirm_fails_fast_when_captcha_solver_fails(self):
+        """2026-11-27 20:00 事故回归：自动订阅模式（VCC_AUTO_CONFIRM=True）下
+        自动打码失败（如超时）应直接 ST_FAILED，不进入人工接管傻等 45 分钟。"""
+        from unittest.mock import patch
+
+        sess = ps.PaySession(sid="capauto", account_id=1,
+                             state=ps.ST_AWAITING_CONFIRM)
+        page = self.FakePage()
+        ps.read_total_safe = lambda _p: ("EGP", 920.0)
+        with patch.object(ps, "_wait_settled", return_value="captcha"), \
+             patch.object(ps, "_try_solve_captcha", return_value=False), \
+             patch.object(ps, "_human_takeover") as human_mock:
+            t = self._run(sess, page, _cfg(VCC_AUTO_CONFIRM=True, VCC_REMOTE_CONTROL=True),
+                          amount=920.0)
+            t.join(timeout=5)
+        human_mock.assert_not_called()
+        self.assertEqual(sess.state, ps.ST_FAILED)
+        self.assertIn("自动打码失败", sess.message)
+
+    def test_manual_confirm_still_falls_back_to_human_on_captcha_failure(self):
+        """手动支付模式（VCC_AUTO_CONFIRM=False）打码失败仍需回落人工接管。"""
+        from unittest.mock import patch
+
+        sess = ps.PaySession(sid="capman", account_id=1,
+                             state=ps.ST_AWAITING_CONFIRM)
+        page = self.FakePage()
+        ps.read_total_safe = lambda _p: ("EGP", 920.0)
+        outcomes = iter(["captcha", "left"])
+        with patch.object(ps, "_wait_settled", side_effect=lambda *a, **k: next(outcomes)), \
+             patch.object(ps, "_try_solve_captcha", return_value=False), \
+             patch.object(ps, "_human_takeover", return_value="resolved") as human_mock, \
+             patch.object(ps, "_record_promo"), \
+             patch.object(ps, "_record_paid_at"), \
+             patch.object(ps, "_clear_checkout_link"), \
+             patch.object(ps, "_schedule_plan_check"):
+            t = self._run(sess, page, _cfg(VCC_AUTO_CONFIRM=False, VCC_REMOTE_CONTROL=True),
+                          amount=920.0)
+            sess._cmd.put({"op": "confirm"})
+            t.join(timeout=5)
+        human_mock.assert_called_once()
+        self.assertEqual(sess.state, ps.ST_DONE)
+
+    def test_offer_rejected_modal_fails_without_blaming_card(self):
+        """2026-12-02 #236 回归：确认支付时弹 "This offer can’t be applied"——不跳转、
+        不扣款、码没消耗。以前不认它，当成已提交去等套餐确认，3 分半后记成静默拒付、
+        冤枉卡。现在直接判失败、给准确原因、按账号计数，卡和重订登记都不碰。"""
+        from unittest.mock import patch
+
+        sess = ps.PaySession(sid="offer", account_id=236, state=ps.ST_AWAITING_CONFIRM)
+        page = self.FakePage()
+        ps.read_total_safe = lambda _p: ("EGP", 920.0)
+        err = "This offer can’t be applied. You can still subscribe without the offer."
+        with patch.object(ps, "_record_promo") as rec_promo, \
+             patch.object(ps, "_record_paid_at") as rec_paid, \
+             patch.object(ps, "_schedule_plan_check") as sched_plan, \
+             patch("core.auto_subscribe_scheduler.record_offer_rejection",
+                   return_value=1) as rec_offer:
+            t = threading.Thread(
+                target=ps._wait_and_submit,
+                args=(page, sess, _cfg(VCC_AUTO_CONFIRM=True), FakeVcc(), "CARD", Path("."),
+                      "EGP", 920.0, "button#submit", lambda _p: err),
+                daemon=True)
+            t.start()
+            sess._cmd.put({"op": "confirm"})
+            t.join(timeout=5)
+        self.assertEqual(page.clicked, ["button#submit"])
+        self.assertEqual(sess.state, ps.ST_FAILED)
+        self.assertIn("优惠", sess.message)
+        rec_offer.assert_called_once_with(236)
+        rec_promo.assert_not_called()
+        rec_paid.assert_not_called()
+        sched_plan.assert_not_called()      # 不走套餐确认 = 不会记成静默拒付
+
+
+class PageErrorOfferTest(unittest.TestCase):
+    class P:
+        def __init__(self, body):
+            self.body = body
+
+        def inner_text(self, sel, timeout=0):
+            if sel == "body":
+                return self.body
+            raise RuntimeError("not found")
+
+    def test_modal_text_is_an_error(self):
+        from core.vcc_checkout_pay import _page_error
+        body = ("Offer applied: smb_x\nSubscribe\nThis offer can’t be applied\n"
+                "You can still subscribe without the offer.\nBack to plans\nReview price")
+        self.assertTrue(ps._is_offer_rejected(_page_error(self.P(body))))
+        self.assertTrue(ps._is_offer_rejected("This offer can't be applied"))
+
+    def test_offer_applied_banner_is_not_an_error(self):
+        from core.vcc_checkout_pay import _page_error
+        self.assertEqual(_page_error(self.P("Offer applied: smb_x\nDue today EGP 920.00\nSubscribe")), "")
+
 
 class Find3dsFrameTest(unittest.TestCase):
     """区分真 3DS 质询和 Stripe 的隐藏预热容器。
