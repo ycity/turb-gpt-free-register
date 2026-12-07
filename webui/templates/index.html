@@ -1404,6 +1404,15 @@
       display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
       padding: 16px;
     }
+    /* 卡池概览的筛选项：外观沿用 pill，点一下下面表格只留那一类卡 */
+    .stat-pill--total { color: #606266; background: #fff; box-shadow: inset 0 0 0 1px #dcdfe6; }
+    .stat-pill {
+      border: 0; cursor: pointer; font-family: inherit; line-height: inherit;
+      transition: box-shadow .12s ease;
+    }
+    .stat-pill:hover { box-shadow: inset 0 0 0 1px currentColor; }
+    .stat-pill.is-active { box-shadow: inset 0 0 0 2px currentColor; }
+    .stat-pill:focus-visible { outline: 2px solid #409eff; outline-offset: 1px; }
     .outlook-filter-v2 .acc-v2-btn-group {
       display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;
       padding: 6px 8px; border: 1px solid #ebeef5; border-radius: 8px;
@@ -2707,6 +2716,11 @@
           <button type="button" class="jobs-tb-btn jobs-tb-btn--good" id="btnCopyAllLinesV2" title="复制当前页所有账号整行，每个账号一行">复制整行</button>
         </div>
         <div class="acc-v2-btn-group">
+          <span class="acc-v2-btn-group-title">表格导出</span>
+          <button type="button" class="jobs-tb-btn jobs-tb-btn--good" id="btnExportAccountsXlsxV2" title="按「邮箱 / 密码 / 2FA / 下个账单 / 注册代理 / 编号」导出为 Excel (.xlsx)；未勾选时导出当前筛选全部账号，已勾选时仅导出选中账号">导出Excel</button>
+          <button type="button" class="jobs-tb-btn jobs-tb-btn--good" id="btnExportAccountsCsvV2" title="按「邮箱 / 密码 / 2FA / 下个账单 / 注册代理 / 编号」导出为 CSV (.csv)；未勾选时导出当前筛选全部账号，已勾选时仅导出选中账号">导出CSV</button>
+        </div>
+        <div class="acc-v2-btn-group">
           <span class="acc-v2-btn-group-title">导入</span>
           <button type="button" class="jobs-tb-btn jobs-tb-btn--primary" id="btnImportSeatV2" title="导入席位账号：每行 邮箱----密码----2FA链接#密钥，导入后从代理池随机分配注册代理">导入席位</button>
         </div>
@@ -2890,12 +2904,12 @@
     </p>
     <section class="outlook-panel-v2" id="cardsPanelV2" aria-label="银行卡池">
       <div class="outlook-filter-v2">
-        <div class="outlook-filter-stats" style="display:flex; gap:16px; align-items:center; flex:1;">
+        <div class="outlook-filter-stats" id="cardStatBar" style="display:flex; gap:16px; align-items:center; flex:1;">
           <span style="font-weight:600; color:#303133;">卡池概览：</span>
-          <span class="pill status-available" id="cardStatEnabled">启用: 0</span>
-          <span class="pill status-used" id="cardStatDisabled">停用: 0</span>
-          <span class="pill status-running" id="cardStatVcc">VCC: 0</span>
-          <span style="color:#909399; font-size:12px;">总计: <span id="cardStatTotal">0</span></span>
+          <button type="button" class="pill status-available stat-pill" id="cardStatEnabled" data-card-filter="enabled" aria-pressed="false" title="只看启用的自有卡">启用: 0</button>
+          <button type="button" class="pill status-used stat-pill" id="cardStatDisabled" data-card-filter="disabled" aria-pressed="false" title="只看停用的自有卡">停用: 0</button>
+          <button type="button" class="pill status-running stat-pill" id="cardStatVcc" data-card-filter="vcc" aria-pressed="false" title="只看 VCC 托管卡">VCC: 0</button>
+          <button type="button" class="pill stat-pill stat-pill--total" id="cardStatTotalBtn" data-card-filter="all" aria-pressed="true" title="显示全部卡">总计: <span id="cardStatTotal">0</span></button>
         </div>
         <div style="display:flex; gap:8px;">
           <button type="button" class="jobs-tb-btn jobs-tb-btn--primary" id="btnOpenCardAdd">添加银行卡</button>
@@ -5137,90 +5151,130 @@ async function loadPromoStats() {
 
 // ============ 银行卡池 ============
 let CUSTOM_CARDS = [];
+// VCC 托管卡；null = VCC 接口不可用（和「接口正常但没卡」区分开）
+let VCC_CARDS = null;
+// 概览当前筛的那一类：all=全部 / vcc / enabled / disabled
+let CARD_POOL_FILTER = 'all';
 
 async function loadCustomCards() {
-  const wrap = $('#cardsTableWrap');
   // VCC 托管卡：只读展示（使用次数/黑名单来自自动订阅调度器）。
   // VCC 接口挂了不挡自定义卡表，单独给一行提示。
-  let vccCards = null;
+  VCC_CARDS = null;
   try {
     const res2 = await api('/api/pay/cards');
-    vccCards = (res2.cards || []).filter(c => c.source === 'vcc');
-    // 黑名单的沉底，其余按自动订阅使用次数降序：最常用和被拉黑的一眼看到
-    vccCards.sort((a, b) =>
+    VCC_CARDS = (res2.cards || []).filter(c => c.source === 'vcc');
+    // 黑名单的沉底，其余按成功订阅次数降序：最能出单和被拉黑的一眼看到
+    VCC_CARDS.sort((a, b) =>
       ((a.auto_sub_blacklist ? 1 : 0) - (b.auto_sub_blacklist ? 1 : 0))
-      || ((b.auto_sub_used || 0) - (a.auto_sub_used || 0)));
-  } catch (e) { /* VCC 不可用时 vccCards 保持 null */ }
+      || ((b.auto_sub_success || 0) - (a.auto_sub_success || 0)));
+  } catch (e) { /* VCC 不可用时 VCC_CARDS 保持 null */ }
   try {
     const res = await api('/api/custom-cards');
     CUSTOM_CARDS = res.cards || [];
   } catch (e) {
-    wrap.innerHTML = `<div class="proxy-pool-v2-empty">读取失败：${esc(e.message || e)}</div>`;
+    $('#cardsTableWrap').innerHTML = `<div class="proxy-pool-v2-empty">读取失败：${esc(e.message || e)}</div>`;
     return;
   }
+  renderCustomCards();
+}
+
+// 概览上的数字始终按全量算；筛选项只决定下面表格画哪几段
+function renderCustomCards() {
+  const vccCards = VCC_CARDS;
   const on = CUSTOM_CARDS.filter(c => c.usable).length;
   $('#cardStatEnabled').textContent = `启用: ${on}`;
   $('#cardStatDisabled').textContent = `停用: ${CUSTOM_CARDS.length - on}`;
-  $('#cardStatTotal').textContent = CUSTOM_CARDS.length;
   $('#cardStatVcc').textContent = `VCC: ${vccCards ? vccCards.length : '?'}`;
+  // VCC 接口不可用时总数只算拿得到的那部分，和 VCC 上的 ? 对得上
+  $('#cardStatTotal').textContent = CUSTOM_CARDS.length + (vccCards ? vccCards.length : 0);
+  document.querySelectorAll('#cardStatBar [data-card-filter]').forEach(b => {
+    const active = b.dataset.cardFilter === CARD_POOL_FILTER;
+    b.classList.toggle('is-active', active);
+    b.setAttribute('aria-pressed', String(active));
+  });
+  // VCC 段只在「总计 / VCC」下画，自有卡段在「总计 / 启用 / 停用」下画；
+  // 拉取失败、没卡这类提示跟着各自的段一起显隐
+  const showVcc = CARD_POOL_FILTER === 'all' || CARD_POOL_FILTER === 'vcc';
+  const showOwn = CARD_POOL_FILTER !== 'vcc';
+  const ownCards = CARD_POOL_FILTER === 'enabled' ? CUSTOM_CARDS.filter(c => c.usable)
+    : CARD_POOL_FILTER === 'disabled' ? CUSTOM_CARDS.filter(c => !c.usable)
+    : CUSTOM_CARDS;
 
   const parts = [];
-  if (vccCards === null) {
-    parts.push('<div class="proxy-pool-v2-empty">VCC 卡列表拉取失败（VCC 接口不可用）。</div>');
-  } else if (!vccCards.length) {
-    parts.push('<div class="proxy-pool-v2-empty">VCC 接口没有返回任何卡。</div>');
-  } else {
-    const vccRows = vccCards.map(c => {
-      const used = c.auto_sub_used ? `用过 ${c.auto_sub_used} 次` : '未用过';
-      const bl = c.auto_sub_blacklist
-        ? '<span class="pill status-failed">黑名单</span>'
-        : '<span style="color:#c0c4cc; font-size:12px;">—</span>';
-      return `<tr>
-        <td class="mono">${esc(c.mask)}</td>
-        <td>${esc(c.holder_name || '-')}</td>
-        <td>${esc(c.currency || 'USD')} ${Number(c.balance).toFixed(2)}</td>
-        <td><span class="pill ${c.usable ? 'status-available' : 'status-used'}">${esc((c.status || '-').toUpperCase())}</span></td>
-        <td>${esc(used)}</td>
-        <td>${bl}</td>
-      </tr>`;
-    }).join('');
-    parts.push(`<div style="font-weight:600; color:#303133; margin:2px 0 8px;">VCC 托管卡 <span style="font-weight:400; color:#909399; font-size:12px;">（使用次数 = 自动订阅实际发起支付的次数）</span></div>
-      <table class="jobs-table-v2">
-      <thead><tr>
-        <th>卡号</th><th>持卡人</th><th>余额</th><th>状态</th><th>自动订阅使用</th><th>黑名单</th>
-      </tr></thead><tbody>${vccRows}</tbody></table>`);
+  if (showVcc) {
+    if (vccCards === null) {
+      parts.push('<div class="proxy-pool-v2-empty">VCC 卡列表拉取失败（VCC 接口不可用）。</div>');
+    } else if (!vccCards.length) {
+      parts.push('<div class="proxy-pool-v2-empty">VCC 接口没有返回任何卡。</div>');
+    } else {
+      const vccRows = vccCards.map(c => {
+        // 成功订阅 = 支付确认套餐生效的次数；发起但静默拒付/失败的不算
+        // （发起次数 auto_sub_used 仍在接口里，给支付弹窗选卡排序用）
+        const ok = c.auto_sub_success ? `成功 ${c.auto_sub_success} 次` : '未成功';
+        const bl = c.auto_sub_blacklist
+          ? '<span class="pill status-failed">黑名单</span>'
+          : '<span style="color:#c0c4cc; font-size:12px;">—</span>';
+        // 静默拒付：提交后套餐确认仍 free 的次数。累计 2 次会被自动拉黑，
+        // 拉黑过的卡这里也标红，和黑名单列对得上。
+        const dec = c.auto_sub_declines || 0;
+        const decCell = dec >= 2
+          ? '<span class="pill status-failed">拒付 ' + dec + ' 次</span>'
+          : (dec === 1
+            ? '<span class="pill status-used">拒付 1 次</span>'
+            : '<span style="color:#c0c4cc; font-size:12px;">—</span>');
+        return `<tr>
+          <td class="mono">${esc(c.mask)}</td>
+          <td>${esc(c.holder_name || '-')}</td>
+          <td>${esc(c.currency || 'USD')} ${Number(c.balance).toFixed(2)}</td>
+          <td><span class="pill ${c.usable ? 'status-available' : 'status-used'}">${esc((c.status || '-').toUpperCase())}</span></td>
+          <td>${esc(ok)}</td>
+          <td>${decCell}</td>
+          <td>${bl}</td>
+        </tr>`;
+      }).join('');
+      parts.push(`<div style="font-weight:600; color:#303133; margin:2px 0 8px;">VCC 托管卡 <span style="font-weight:400; color:#909399; font-size:12px;">（成功订阅 = 支付确认套餐生效的次数，发起但失败的不算；拒付 = 静默拒付次数，累计 2 次自动拉黑）</span></div>
+        <table class="jobs-table-v2">
+        <thead><tr>
+          <th>卡号</th><th>持卡人</th><th>余额</th><th>状态</th><th>成功订阅</th><th>静默拒付</th><th>黑名单</th>
+        </tr></thead><tbody>${vccRows}</tbody></table>`);
+    }
   }
-  if (!CUSTOM_CARDS.length) {
-    parts.push('<div class="proxy-pool-v2-empty" style="margin-top:16px;">还没有自定义卡，点右上角「添加银行卡」登记一张。</div>');
-    wrap.innerHTML = parts.join('');
-    return;
+  if (showOwn) {
+    if (!ownCards.length) {
+      const msg = CARD_POOL_FILTER === 'enabled' ? '没有启用状态的自有卡。'
+        : CARD_POOL_FILTER === 'disabled' ? '没有停用状态的自有卡。'
+        : '还没有自定义卡，点右上角「添加银行卡」登记一张。';
+      parts.push(`<div class="proxy-pool-v2-empty" style="margin-top:16px;">${msg}</div>`);
+    } else {
+      const rows = ownCards.map(c => {
+        const used = c.use_count ? `用过 ${c.use_count} 次` : '未用过';
+        const last = c.last_used_at ? String(c.last_used_at).slice(0, 16).replace('T', ' ') : '';
+        return `<tr>
+          <td class="mono">${esc(c.mask)}</td>
+          <td>${esc(c.label || '-')}</td>
+          <td>${esc(c.holder_name || '-')}</td>
+          <td class="mono">${esc(c.exp_month)}/${esc(String(c.exp_year).slice(-2))}</td>
+          <td>${esc(c.currency)} ${Number(c.balance).toFixed(2)}</td>
+          <td><span class="pill ${c.usable ? 'status-available' : 'status-used'}">${c.usable ? '启用' : '停用'}</span></td>
+          <td title="${esc(last)}">${esc(used)}</td>
+          <td style="white-space:nowrap;">
+            <button type="button" class="jobs-tb-btn" data-card-secrets="${c.local_id}">查看</button>
+            <button type="button" class="jobs-tb-btn" data-card-edit="${c.local_id}">编辑</button>
+            <button type="button" class="jobs-tb-btn" data-card-toggle="${c.local_id}">${c.usable ? '停用' : '启用'}</button>
+            <button type="button" class="jobs-tb-btn" data-card-del="${c.local_id}">删除</button>
+          </td>
+        </tr>`;
+      }).join('');
+      // 上面有 VCC 段时留出间距；筛到只剩自有卡时顶到最上面就不留
+      parts.push(`<div style="font-weight:600; color:#303133; margin:${showVcc ? 16 : 2}px 0 8px;">自有卡</div>
+        <table class="jobs-table-v2">
+        <thead><tr>
+          <th>卡号</th><th>备注名</th><th>持卡人</th><th>有效期</th>
+          <th>余额</th><th>状态</th><th>使用</th><th>操作</th>
+        </tr></thead><tbody>${rows}</tbody></table>`);
+    }
   }
-  const rows = CUSTOM_CARDS.map(c => {
-    const used = c.use_count ? `用过 ${c.use_count} 次` : '未用过';
-    const last = c.last_used_at ? String(c.last_used_at).slice(0, 16).replace('T', ' ') : '';
-    return `<tr>
-      <td class="mono">${esc(c.mask)}</td>
-      <td>${esc(c.label || '-')}</td>
-      <td>${esc(c.holder_name || '-')}</td>
-      <td class="mono">${esc(c.exp_month)}/${esc(String(c.exp_year).slice(-2))}</td>
-      <td>${esc(c.currency)} ${Number(c.balance).toFixed(2)}</td>
-      <td><span class="pill ${c.usable ? 'status-available' : 'status-used'}">${c.usable ? '启用' : '停用'}</span></td>
-      <td title="${esc(last)}">${esc(used)}</td>
-      <td style="white-space:nowrap;">
-        <button type="button" class="jobs-tb-btn" data-card-secrets="${c.local_id}">查看</button>
-        <button type="button" class="jobs-tb-btn" data-card-edit="${c.local_id}">编辑</button>
-        <button type="button" class="jobs-tb-btn" data-card-toggle="${c.local_id}">${c.usable ? '停用' : '启用'}</button>
-        <button type="button" class="jobs-tb-btn" data-card-del="${c.local_id}">删除</button>
-      </td>
-    </tr>`;
-  }).join('');
-  parts.push(`<div style="font-weight:600; color:#303133; margin:16px 0 8px;">自有卡</div>
-    <table class="jobs-table-v2">
-    <thead><tr>
-      <th>卡号</th><th>备注名</th><th>持卡人</th><th>有效期</th>
-      <th>余额</th><th>状态</th><th>使用</th><th>操作</th>
-    </tr></thead><tbody>${rows}</tbody></table>`);
-  wrap.innerHTML = parts.join('');
+  $('#cardsTableWrap').innerHTML = parts.join('');
 }
 
 function _cardModalShow(show) {
@@ -5286,6 +5340,8 @@ async function saveCustomCard() {
   }
   _cardModalShow(false);
   showToast(id ? '已保存' : '已添加');
+  // 筛在别的类别时新加的卡会被藏起来，加完切回全部让它露出来
+  if (!id) CARD_POOL_FILTER = 'all';
   loadCustomCards();
 }
 
@@ -6907,6 +6963,20 @@ function updateAccountSelectionUi(pageRows = null) {
     }
   });
 
+  const exportCount = ACCOUNT_SELECTED.size;
+  const exportSpecs = [
+    ['btnExportAccountsXlsxV2', '导出Excel', 'Excel (.xlsx)'],
+    ['btnExportAccountsCsvV2', '导出CSV', 'CSV (.csv)'],
+  ];
+  exportSpecs.forEach(([id, baseLabel, fmtDesc]) => {
+    const el = document.getElementById(id);
+    if (!el || el.dataset.exporting === '1') return;
+    el.textContent = exportCount > 0 ? `${baseLabel}(${exportCount})` : baseLabel;
+    el.title = exportCount > 0
+      ? `按「邮箱 / 密码 / 2FA / 下个账单 / 注册代理 / 编号」导出已选的 ${exportCount} 个账号为 ${fmtDesc}`
+      : `按「邮箱 / 密码 / 2FA / 下个账单 / 注册代理 / 编号」导出当前筛选全部账号为 ${fmtDesc}`;
+  });
+
   if (!pageRows) pageRows = ACCOUNTS;
   const pageIds = pageRows.map(r => Number(r.id));
   const checkedCount = pageIds.filter(id => ACCOUNT_SELECTED.has(id)).length;
@@ -8076,6 +8146,72 @@ async function downloadSelectedAccountFullExport() {
   showToast(`已导出 ${lines.length} 个账号`);
 }
 
+async function exportAccountsTable(format) {
+  const fmt = format === 'csv' ? 'csv' : 'xlsx';
+  const fmtLabel = fmt === 'csv' ? 'CSV' : 'Excel';
+  const btn = document.getElementById(fmt === 'csv' ? 'btnExportAccountsCsvV2' : 'btnExportAccountsXlsxV2');
+  const payload = { format: fmt, prepare: true };
+  if (ACCOUNT_SELECTED.size > 0) {
+    // 优先按当前表格展示顺序排列已选账号，再补上其它页已选账号
+    const ordered = [];
+    const seen = new Set();
+    ACCOUNTS.forEach(r => {
+      const id = Number(r.id);
+      if (ACCOUNT_SELECTED.has(id) && !seen.has(id)) {
+        seen.add(id);
+        ordered.push(id);
+      }
+    });
+    ACCOUNT_SELECTED.forEach(rawId => {
+      const id = Number(rawId);
+      if (!seen.has(id)) {
+        seen.add(id);
+        ordered.push(id);
+      }
+    });
+    payload.account_ids = ordered;
+  } else {
+    payload.archived = SHOW_ARCHIVED_ACCOUNTS ? 'only' : '0';
+    payload.plan = getAccountsPlanFilter();
+    payload.codex_status = getAccountsCodexFilter();
+    payload.totp_status = getAccountsTotpFilter();
+    payload.seat = getAccountsSeatFilter();
+    payload.q = getAccountsQuery();
+    payload.date_from = document.getElementById('dateFromAccountsV2')?.value || '';
+    payload.date_to = document.getElementById('dateToAccountsV2')?.value || '';
+  }
+
+  if (btn) {
+    btn.dataset.exporting = '1';
+    btn.disabled = true;
+    btn.textContent = '导出中…';
+  }
+  try {
+    const r = await api('/api/accounts/export-table', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!r.download_url) throw new Error('服务端未返回下载地址');
+    const a = document.createElement('a');
+    a.href = r.download_url;
+    a.download = r.filename || '';
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => a.remove(), 1000);
+    showToast(`已导出 ${r.count || 0} 个账号（${fmtLabel}）`);
+  } catch (err) {
+    showToast(`导出 ${fmtLabel} 失败: ` + err.message);
+  } finally {
+    if (btn) {
+      delete btn.dataset.exporting;
+      btn.disabled = false;
+    }
+    updateAccountSelectionUi();
+  }
+}
+
 async function copySelectedAccountFullExport() {
   const ids = Array.from(ACCOUNT_SELECTED).map(Number);
   if (!ids.length) { showToast('请先选择账号'); return; }
@@ -9010,6 +9146,13 @@ $('#promoImportModal').addEventListener('click', e => { if (e.target.id === 'pro
 // ---- 银行卡池 ----
 $('#btnOpenCardAdd').addEventListener('click', () => openCardEdit(0));
 $('#btnRefreshCards').addEventListener('click', loadCustomCards);
+// 概览筛选项：只重画表格，不重新拉接口
+$('#cardStatBar').addEventListener('click', e => {
+  const btn = e.target.closest('[data-card-filter]');
+  if (!btn) return;
+  CARD_POOL_FILTER = btn.dataset.cardFilter;
+  renderCustomCards();
+});
 $('#btnCloseCardEdit').addEventListener('click', () => _cardModalShow(false));
 $('#btnCancelCardEdit').addEventListener('click', () => _cardModalShow(false));
 $('#btnCardSave').addEventListener('click', saveCustomCard);
@@ -9088,6 +9231,8 @@ $('#emailChangeModalV2').addEventListener('click', e => { if (e.target.id === 'e
   bind('btnDownloadSelectedFullExportV2', downloadSelectedAccountFullExport);
   bind('btnCopySelectedFullExportV2', copySelectedAccountFullExport);
   bind('btnCopySelectedLoginCredentialsV2', copySelectedAccountLoginCredentials);
+  bind('btnExportAccountsXlsxV2', () => exportAccountsTable('xlsx'));
+  bind('btnExportAccountsCsvV2', () => exportAccountsTable('csv'));
   bind('btnArchiveSelectedAccountsV2', archiveSelectedAccounts);
   bind('btnDeleteSelectedAccountsV2', deleteSelectedAccounts);
   bind('btnImportSeatV2', openSeatImportModal);

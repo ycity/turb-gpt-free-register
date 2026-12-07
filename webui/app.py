@@ -861,6 +861,127 @@ def create_app(auth_code: str | None = None) -> Flask:
                 skipped.append({"id": acc_id, "email": acc.get("email"), "reason": "值为空"})
         return jsonify({"ok": True, "field": field, "values": values, "count": len(values), "skipped": skipped})
 
+    @app.post("/api/accounts/export-table")
+    def api_accounts_export_table():
+        """按「邮箱 / 密码 / 2FA / 下个账单 / 注册代理 / 编号」导出 Excel(.xlsx) 或 CSV(.csv)。
+
+        Body:
+          - format: "xlsx"（默认，兼容 "excel"）或 "csv"
+          - account_ids / ids: 可选；传非空数组时仅导出选中账号，否则导出当前筛选条件下的全部账号
+          - archived / plan / codex_status / totp_status / seat / q / date_from / date_to: 筛选条件
+          - prepare: true 时写入一次性下载缓存并返回 {download_url, filename, count, format}
+        """
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        from core.spreadsheet_export import (
+            build_account_export_rows,
+            render_accounts_csv,
+            render_accounts_xlsx,
+        )
+
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"ok": False, "error": "请求体必须是 JSON 对象"}), 400
+
+        raw_fmt = str(data.get("format") or "xlsx").strip().lower()
+        if raw_fmt in ("xlsx", "excel"):
+            fmt = "xlsx"
+        elif raw_fmt == "csv":
+            fmt = "csv"
+        else:
+            return jsonify({"ok": False, "error": "format 仅支持 xlsx 或 csv"}), 400
+
+        ids = data.get("account_ids")
+        if ids is None:
+            ids = data.get("ids")
+
+        accounts: list[dict] = []
+        selected_mode = False
+        if isinstance(ids, list) and len(ids) > 0:
+            selected_mode = True
+            if len(ids) > 50000:
+                return jsonify({"ok": False, "error": "单次最多导出 50000 个账号"}), 400
+            seen: set[int] = set()
+            for raw in ids:
+                try:
+                    acc_id = int(raw)
+                except (TypeError, ValueError):
+                    continue
+                if acc_id in seen:
+                    continue
+                seen.add(acc_id)
+                acc = db.get_account(acc_id)
+                if acc:
+                    accounts.append(acc)
+        else:
+            archived = str(data.get("archived", "0") or "0").lower()
+            plan_filter = str(data.get("plan", "") or "").lower()
+            codex_filter = str(data.get("codex_status", "") or "").strip().lower()
+            totp_filter = str(
+                data.get("totp_status")
+                or data.get("totp_filter")
+                or data.get("twofa_status")
+                or ""
+            ).strip().lower()
+            q = str(data.get("q", "") or "").strip()
+            date_from = str(data.get("date_from", "") or "").strip() or None
+            date_to = str(data.get("date_to", "") or "").strip() or None
+            seat_filter = str(data.get("seat", "") or "").strip().lower()
+            accounts = db.list_accounts(
+                limit=50000,
+                archived=archived,
+                plan_filter=plan_filter,
+                codex_filter=codex_filter,
+                q=q,
+                date_from=date_from,
+                date_to=date_to,
+                totp_filter=totp_filter,
+                seat_filter=seat_filter,
+            )
+
+        if not accounts:
+            return jsonify({"ok": False, "error": "没有可导出的账号"}), 400
+
+        proxy_names = _proxy_name_map()
+        table_rows = build_account_export_rows(
+            accounts,
+            proxy_name_fn=lambda row: _registration_proxy_name(row, proxy_names),
+        )
+        now_sgt = _dt.now(_tz(_td(hours=8)))
+        prefix = "accounts-selected" if selected_mode else "accounts-export"
+        if fmt == "xlsx":
+            content = render_accounts_xlsx(table_rows)
+            filename = f"{prefix}-{now_sgt.strftime('%Y%m%d-%H%M%S')}.xlsx"
+            mimetype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        else:
+            content = render_accounts_csv(table_rows)
+            filename = f"{prefix}-{now_sgt.strftime('%Y%m%d-%H%M%S')}.csv"
+            mimetype = "text/csv; charset=utf-8"
+
+        if data.get("prepare"):
+            download_id = _put_prepared_download(content, filename, mimetype)
+            return jsonify({
+                "ok": True,
+                "prepared": True,
+                "download_id": download_id,
+                "download_url": f"/api/downloads/{download_id}",
+                "filename": filename,
+                "format": fmt,
+                "count": len(table_rows),
+            })
+
+        return Response(
+            content,
+            mimetype=mimetype,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Content-Length": str(len(content)),
+                "Cache-Control": "no-store, max-age=0",
+                "Pragma": "no-cache",
+                "X-Content-Type-Options": "nosniff",
+                "X-Download-Options": "noopen",
+            },
+        )
+
     @app.post("/api/accounts/import-seat")
     def api_accounts_import_seat():
         """
@@ -1268,6 +1389,7 @@ def create_app(auth_code: str | None = None) -> Flask:
 
         body = request.get_json(silent=True) or {}
         card_id = str(body.get("card_id") or "").strip()
+        skip_last4s = body.get("skip_last4s") or None
         try:
             from core import card_rebind_service
         except Exception as exc:
@@ -1277,6 +1399,7 @@ def create_app(auth_code: str | None = None) -> Flask:
             account_id=acc_id, email=email, card_id=card_id, trigger="manual",
             proxy=card_rebind_service._normalize_proxy(body.get("proxy"))
             or str(acc.get("proxy_used") or "") or None,
+            skip_last4s=skip_last4s,
         )
         queued_payload = {k: v for k, v in queued.items() if k != "future"}
         if queued.get("busy"):
@@ -1295,6 +1418,7 @@ def create_app(auth_code: str | None = None) -> Flask:
         data = request.get_json(silent=True) or {}
         ids = data.get("account_ids") or data.get("ids") or []
         card_id = str(data.get("card_id") or "").strip()
+        skip_last4s = data.get("skip_last4s") or None
         if not isinstance(ids, list) or not ids:
             return jsonify({"ok": False, "error": "account_ids 必须是非空数组"}), 400
         if len(ids) > 500:
@@ -1330,6 +1454,7 @@ def create_app(auth_code: str | None = None) -> Flask:
             queued = card_rebind_service.enqueue_account_card_rebind(
                 account_id=acc_id, email=email, card_id=card_id, trigger="manual_bulk",
                 proxy=str(acc.get("proxy_used") or "") or None,
+                skip_last4s=skip_last4s,
             )
             public = {k: v for k, v in queued.items() if k != "future"}
             if queued.get("accepted"):
@@ -2176,18 +2301,25 @@ def create_app(auth_code: str | None = None) -> Flask:
             vcc_error = f"{type(exc).__name__}: {exc}"
             logger.warning("查询 VCC 卡列表失败，仅返回自定义卡：%s", vcc_error)
 
-        # 自动订阅的使用次数和黑名单：调度器是唯一写入方（storage_meta
-        # 的 auto_sub_card_usage 计数 + AUTO_SUBSCRIBE_CARD_BLACKLIST），
-        # 卡池页要展示这两列。读不到就按全 0/不在黑名单，别挡住卡列表。
+        # 自动订阅的使用次数/成功订阅数/黑名单/静默拒付计数：调度器是唯一
+        # 写入方（storage_meta 的 auto_sub_card_usage 发起计数、
+        # auto_sub_card_success 成功计数、auto_sub_card_declines 拒付计数 +
+        # AUTO_SUBSCRIBE_CARD_BLACKLIST 与 auto_sub_card_blacklist），
+        # 卡池页要展示这几列。读不到就按全 0/不在黑名单，别挡住卡列表。
         try:
             from core.auto_subscribe_scheduler import (
-                _card_blacklist, _low_balance_threshold, card_usage,
+                _CARD_DECLINES_KEY, _card_blacklist, _low_balance_threshold,
+                _meta_json, card_success, card_usage,
             )
             usage = card_usage()
+            success = card_success()
             blacklist = _card_blacklist()
             low_bal_threshold = _low_balance_threshold()
+            declines = _meta_json(_CARD_DECLINES_KEY, {})
+            if not isinstance(declines, dict):
+                declines = {}
         except Exception:  # noqa: BLE001
-            usage, blacklist, low_bal_threshold = {}, set(), 18.0
+            usage, success, blacklist, low_bal_threshold, declines = {}, {}, set(), 18.0, {}
 
         for r in rows:
             status = str(r.get("cardStatus") or "")
@@ -2209,7 +2341,9 @@ def create_app(auth_code: str | None = None) -> Flask:
                 "source": "vcc",
                 "tail4": tail4,
                 "auto_sub_used": usage.get(tail4, 0),
+                "auto_sub_success": success.get(tail4, 0),
                 "auto_sub_blacklist": tail4 in blacklist,
+                "auto_sub_declines": int(declines.get(tail4) or 0),
                 "currency": "USD",
             })
 

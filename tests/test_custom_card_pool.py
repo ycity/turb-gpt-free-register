@@ -151,23 +151,24 @@ class ApiWiringTest(unittest.TestCase):
                       '@app.get("/api/custom-cards/<int:local_id>/secrets")'):
             self.assertIn(route, APP)
 
-    def test_pay_cards_merges_custom(self):
+    def _pay_cards_body(self):
+        """api_pay_cards 的源码，截到下一个路由为止（函数会随卡池统计变长，别写死字符数）。"""
         idx = APP.index('def api_pay_cards')
-        body = APP[idx:idx + 2600]
+        end = APP.find('\n    @app.', idx)
+        return APP[idx:end if end > 0 else None]
+
+    def test_pay_cards_merges_custom(self):
+        body = self._pay_cards_body()
         self.assertIn("list_cards as list_custom", body)
         self.assertIn("only_enabled=True", body)
 
     def test_disabled_cards_hidden_from_pay(self):
         """停用的卡不该出现在支付选卡列表里。"""
-        idx = APP.index('def api_pay_cards')
-        body = APP[idx:idx + 2600]
-        self.assertIn("only_enabled=True", body)
+        self.assertIn("only_enabled=True", self._pay_cards_body())
 
     def test_vcc_failure_still_returns_custom(self):
         """VCC 挂了也要能用自己的卡，否则手头有卡却付不了。"""
-        idx = APP.index('def api_pay_cards')
-        body = APP[idx:idx + 2600]
-        self.assertIn("vcc_error", body)
+        self.assertIn("vcc_error", self._pay_cards_body())
 
     def test_secrets_route_handles_custom_id(self):
         idx = APP.index('def api_pay_card_secrets')
