@@ -1183,6 +1183,11 @@ _FAILURE_TEXTS = (
     "支付未成功",
     "カードが拒否されました",
     "お支払いを処理できませんでした",
+    # 优惠在确认支付时被拒（2026-12-02 #236）：原地弹窗、不跳转、不扣款。
+    # 以前不认它，会话被当成"已提交"去等套餐确认，3 分半后记成静默拒付、冤枉卡。
+    "without the offer",              # "You can still subscribe without the offer"
+    "this offer can’t be applied",    # 页面上的撇号是弯的
+    "this offer can't be applied",
 )
 
 
