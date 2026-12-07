@@ -15,6 +15,9 @@
 accounts/
 H_API.md
 
+# 仓库根目录的临时凭据文件（导入/测试用的邮箱密码，用完即删）
+/account.txt
+
 # Codex 授权凭证（含 access/refresh/id token）
 codex_accounts/
 codex_导出状态.json
