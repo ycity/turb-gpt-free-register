@@ -4,6 +4,8 @@ import logging
 import json
 import threading
 import time
+
+import pyotp
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -281,8 +283,9 @@ def _password_verify(session: BrowserSession, password: str) -> dict:
     return resp.json()
 
 
-def _mfa_issue_challenge(session: BrowserSession, factor_id: str) -> dict:
-    headers = session.get_auth_headers(referer="https://auth.openai.com/mfa-challenge")
+def _mfa_issue_challenge(session: BrowserSession, factor_id: str, *,
+                         referer: str = "https://auth.openai.com/mfa-challenge") -> dict:
+    headers = session.get_auth_headers(referer=referer)
     headers.pop("openai-sentinel-token", None)
     headers.pop("openai-sentinel-so-token", None)
     resp = session.post(
@@ -295,8 +298,9 @@ def _mfa_issue_challenge(session: BrowserSession, factor_id: str) -> dict:
     return resp.json()
 
 
-def _mfa_verify(session: BrowserSession, factor_id: str, code: str) -> dict:
-    headers = session.get_auth_headers(referer="https://auth.openai.com/mfa-challenge")
+def _mfa_verify(session: BrowserSession, factor_id: str, code: str, *,
+                referer: str = "https://auth.openai.com/mfa-challenge") -> dict:
+    headers = session.get_auth_headers(referer=referer)
     headers.pop("openai-sentinel-token", None)
     headers.pop("openai-sentinel-so-token", None)
     resp = session.post(
@@ -307,6 +311,21 @@ def _mfa_verify(session: BrowserSession, factor_id: str, code: str) -> dict:
     )
     resp.raise_for_status()
     return resp.json()
+
+
+def _submit_mfa_totp(session: BrowserSession, factor_id: str, secret: str, *,
+                     referer: str | None = None) -> dict:
+    """出码并提交 TOTP MFA challenge（补密码 reauth 等场景用）。
+
+    与查活登录分支的内联 MFA 处理同源：issue_challenge → pyotp 出码 → verify。
+    secret 由调用方显式传入（DB 里的账号 totp_secret）。
+    """
+    rf = referer or "https://auth.openai.com/mfa-challenge"
+    _mfa_issue_challenge(session, factor_id, referer=rf)
+    code = pyotp.TOTP(secret).now()
+    if not code:
+        raise RuntimeError("TOTP 出码失败：secret 为空")
+    return _mfa_verify(session, factor_id, code, referer=rf)
 
 
 def _follow_continue_and_fetch(session: BrowserSession, continue_url: str, *, referer: str) -> dict:

@@ -83,13 +83,16 @@ class ResetFlowTest(unittest.TestCase):
         nav.url = "https://auth.openai.com/email-verification?y=2"
         session.get.side_effect = [session.get.return_value, nav]
 
-        pr.trigger_add_password_reauth(session, "a@b.test")
+        with patch.object(pr, "send_email_otp") as send_otp:
+            pr.trigger_add_password_reauth(session, "a@b.test")
 
         signin_url = session.post.call_args.args[0]
         self.assertIn("https://chatgpt.com/api/auth/signin/openai", signin_url)
         self.assertIn("reauth=password", signin_url)
+        self.assertIn("post_login_add_password=true", signin_url)
         body = session.post.call_args.kwargs["data"]
-        self.assertIn("action%3Dadd_password", body)
+        self.assertIn("settings%2Fsecurity", body)
+        send_otp.assert_called_once_with(session, referer="https://auth.openai.com/email-verification?y=2")
 
     def test_reauth_rejects_unexpected_landing(self):
         """authorize 没落到 email-verification 说明 reauth 未按预期触发。"""

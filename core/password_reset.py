@@ -30,6 +30,7 @@ from core.codex_oauth import _post_json, _resp_json
 from core.openai_auth import (
     build_sentinel_header,
     request_sentinel_token,
+    send_email_otp,
     validate_email_otp,
     EmailOtpInvalidError,
 )
@@ -94,10 +95,14 @@ def _decode_auth_session(session: BrowserSession) -> dict:
 
 
 def trigger_add_password_reauth(session: BrowserSession, email: str, action: str = "add_password") -> float:
-    """发起 reauth 并触发 reauth OTP 邮件；返回 OTP 的 after_ts。
+    """发起补密码重认证并触发 reauth OTP 邮件；返回 OTP 的 after_ts。
 
-    照抄 2FA 流程的 ``_trigger_reauth``（chatgpt.com signin + reauth=password），
-    仅把 callbackUrl 的 action 换成补密码入口。
+    2026-11-27 实抓 ChatGPT 安全设置页（/settings/security -> Password -> Add）：
+      POST /api/auth/signin/openai?prompt=login&screen_hint=login_or_signup
+           &reauth=password&max_age=0&login_hint=<email>&post_login_add_password=true
+      body: callbackUrl=https://chatgpt.com/settings/security&csrfToken=...&json=true
+    关键参数是 query 中的 ``post_login_add_password=true``（它决定 auth-session
+    开启添加密码状态，使 /api/accounts/password/add 放行）。
     """
     prefix = _log_prefix(email)
     csrf_resp = session.get(
@@ -108,21 +113,23 @@ def trigger_add_password_reauth(session: BrowserSession, email: str, action: str
     csrf_token = csrf_resp.json()["csrfToken"]
 
     query = {
-        "connection": "password",
-        "login_hint": email,
+        "prompt": "login",
+        "screen_hint": "login_or_signup",
         "reauth": "password",
         "max_age": "0",
+        "login_hint": email,
+        "post_login_add_password": "true",
         "ext-oai-did": session.device_id,
     }
     body = urlencode({
-        "callbackUrl": f"https://chatgpt.com/?action={action}",
+        "callbackUrl": "https://chatgpt.com/settings/security",
         "csrfToken": csrf_token,
         "json": "true",
     })
     resp = session.post(
         "https://chatgpt.com/api/auth/signin/openai?" + urlencode(query),
         headers={
-            **session.get_nextauth_headers(referer="https://chatgpt.com/"),
+            **session.get_nextauth_headers(referer="https://chatgpt.com/settings/security"),
             "content-type": "application/x-www-form-urlencoded",
             "origin": "https://chatgpt.com",
         },
@@ -136,14 +143,41 @@ def trigger_add_password_reauth(session: BrowserSession, email: str, action: str
     after_ts = time.time()
     nav = session.get(
         auth_url,
-        headers=session.get_auth_navigate_headers(referer="https://chatgpt.com/"),
+        headers=session.get_auth_navigate_headers(referer="https://chatgpt.com/settings/security"),
         allow_redirects=True,
     )
     final_url = str(getattr(nav, "url", "") or "")
     logger.info("%s reauth authorize 落点：%s", prefix, final_url[:120])
     if "/email-verification" not in final_url:
         raise RuntimeError(f"{prefix} reauth 落点异常（预期 /email-verification）：{final_url[:200]}")
+    # 与 2FA 重认证保持一致：仅跟随 authorize URL 落到 /email-verification 有时只打开页面
+    # 而不真正投递邮件，必须显式 GET /api/accounts/email-otp/send 触发发码。
+    send_email_otp(session, referer=final_url)
+    logger.info("%s 已显式触发邮箱重认证 OTP 发送", prefix)
     return after_ts
+
+
+def complete_reauth_mfa_if_needed(session: BrowserSession, email: str, validate_result: dict) -> dict:
+    """已开 2FA 的账号在 reauth OTP 校验后会进入 mfa_challenge，需完成 TOTP 才能落到 new-password。"""
+    page_type = str(((validate_result or {}).get("page") or {}).get("type") or "")
+    continue_url = str((validate_result or {}).get("continue_url") or "")
+    if page_type != "mfa_challenge" and "/mfa-challenge/" not in continue_url:
+        return validate_result
+    from core.account_liveness import _account_totp_secret, _extract_factor_id, _submit_mfa_totp
+
+    prefix = _log_prefix(email)
+    factor_id = _extract_factor_id(validate_result, continue_url)
+    secret = _account_totp_secret(email)
+    if not factor_id or not secret:
+        raise RuntimeError(f"{prefix} reauth 进入 mfa_challenge 但缺少 factor_id 或 TOTP 密钥")
+    mfa_result = _submit_mfa_totp(session, factor_id, secret, referer=continue_url or None)
+    logger.info(
+        "%s reauth MFA 校验通过 page=%s continue=%s",
+        prefix,
+        ((mfa_result or {}).get("page") or {}).get("type") or "-",
+        str((mfa_result or {}).get("continue_url") or "-")[:100],
+    )
+    return mfa_result
 
 
 def submit_new_password(session: BrowserSession, email: str, new_password: str, *, endpoint: str = "add") -> dict:
@@ -160,6 +194,9 @@ def submit_new_password(session: BrowserSession, email: str, new_password: str, 
         so_header=so_header,
     )
     if resp.status_code not in (200, 204):
+        flags = _decode_auth_session(session)
+        logger.warning("%s password/%s 失败 status=%s flags=%s body=%s",
+                       prefix, endpoint, resp.status_code, sorted(flags.keys())[:10], (resp.text or "")[:240])
         raise RuntimeError(_friendly_add_error(resp.status_code, resp.text or ""))
     data = _resp_json(resp)
     logger.info(
@@ -208,6 +245,7 @@ def run_password_backfill(
             prefix, (validate_result.get("page") or {}).get("type") or "-",
             validate_result.get("continue_url") or "-",
         )
+        complete_reauth_mfa_if_needed(session, email, validate_result)
         add_result = submit_new_password(session, email, new_password)
         return session, {"password": new_password, "add": add_result}
     except BaseException:
@@ -222,6 +260,7 @@ __all__ = [
     "PASSWORD_MIN_LENGTH",
     "EmailOtpInvalidError",
     "trigger_add_password_reauth",
+    "complete_reauth_mfa_if_needed",
     "submit_new_password",
     "run_password_backfill",
 ]
