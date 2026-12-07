@@ -869,6 +869,329 @@ class StripeFallbackAndRegistrationFlowTest(unittest.TestCase):
             db.update_account_single_seat(56, res)
         mock_plan_upd2.assert_not_called()
 
+    def test_extract_team_promo_campaign_and_payload_builder(self):
+        self.assertEqual(single_seat.extract_team_promo_campaign(None), ("", ""))
+        self.assertEqual(single_seat.extract_team_promo_campaign({}), ("", ""))
+        # Plus / Go 活动绝不误用于 Team
+        self.assertEqual(
+            single_seat.extract_team_promo_campaign({
+                "plus": {"id": "plus-1-month-free", "metadata": {"plan_name": "chatgptplusplan"}},
+                "go": {"id": "go-1-month-50-pct-off", "metadata": {"plan_name": "chatgptgoplan"}},
+            }),
+            ("", ""),
+        )
+        # 显式标了非 team plan_name 也要过滤
+        self.assertEqual(
+            single_seat.extract_team_promo_campaign({
+                "team": {"id": "wrong-plus", "metadata": {"plan_name": "chatgptplusplan"}},
+            }),
+            ("", ""),
+        )
+        # 命中 team-1-month-free
+        self.assertEqual(
+            single_seat.extract_team_promo_campaign({
+                "team": {
+                    "id": "team-1-month-free",
+                    "metadata": {
+                        "plan_name": "chatgptteamplan",
+                        "title": "Try Business free for 1 month",
+                    },
+                }
+            }),
+            ("team-1-month-free", "Try Business free for 1 month"),
+        )
+        # 自定义键但 metadata.plan_name == chatgptteamplan
+        self.assertEqual(
+            single_seat.extract_team_promo_campaign({
+                "biz_special": {
+                    "id": "team-50-off",
+                    "metadata": {
+                        "plan_name": "chatgptteamplan",
+                        "promotion_type_label": "1-month 50% off",
+                    },
+                }
+            }),
+            ("team-50-off", "1-month 50% off"),
+        )
+
+        # build_create_payload：campaign 与 promo_code 互斥
+        p_camp = single_seat.build_create_payload("w", 2, "US", "USD", campaign="team-1-month-free")
+        self.assertEqual(
+            p_camp.get("promo_campaign"),
+            {"promo_campaign_id": "team-1-month-free", "is_coupon_from_query_param": False},
+        )
+        self.assertNotIn("promo_code", p_camp)
+
+        p_both = single_seat.build_create_payload("w", 2, "US", "USD", promo="CODE123", campaign="team-1-month-free")
+        self.assertEqual(p_both.get("promo_code"), "CODE123")
+        self.assertNotIn("promo_campaign", p_both)
+
+    def test_probe_runs_accounts_check_before_checkout_and_passes_team_campaign(self):
+        call_order = []
+        posted_payloads = []
+
+        class FakeResp:
+            def __init__(self, payload, status_code=200):
+                self._p = payload
+                self.status_code = status_code
+                self.text = json.dumps(payload)
+
+            def json(self):
+                return self._p
+
+        class FakeEnv:
+            exit_geo = {"country": "US"}
+            blocked_until = 0.0
+            blocked_reason = ""
+
+            def __init__(self, **_kw):
+                pass
+
+            def js_timezone_offset_min(self):
+                return -480
+
+            def get_chatgpt_navigate_headers(self, **_kw):
+                return {}
+
+            def get_chatgpt_headers(self, **_kw):
+                return {}
+
+            def get(self, url, **_kw):
+                if "accounts/check/v4-2023-04-27" in url:
+                    call_order.append("accounts_check")
+                    return FakeResp({
+                        "accounts": {
+                            "default": {
+                                "account": {"account_id": "acc-t", "plan_type": "free"},
+                                "entitlement": {"subscription_plan": "chatgptfreeplan", "has_active_subscription": False},
+                                "has_eligible_promotion": True,
+                                "eligible_promo_campaigns": {
+                                    "team": {
+                                        "id": "team-1-month-free",
+                                        "metadata": {
+                                            "plan_name": "chatgptteamplan",
+                                            "title": "Try Business free for 1 month",
+                                            "discount": {"percentage": 100},
+                                        },
+                                    },
+                                },
+                                "eligible_offers": {"offers": [{"id": "chatgptteamplan"}]},
+                            }
+                        }
+                    })
+                if "payments/checkout/openai_llc" in url:
+                    call_order.append("checkout_detail")
+                    return FakeResp({
+                        "business_minimum_seats": 1,
+                        "checkout_state": {
+                            "currency": "usd",
+                            "total": {
+                                "subtotal": {"minorUnitsAmount": 5000, "amount": None},
+                                "discount": {"minorUnitsAmount": 5000, "amount": None},
+                                "total": {"minorUnitsAmount": 0, "amount": None},
+                            },
+                        },
+                    })
+                return FakeResp({})
+
+            def post(self, url, data=None, **_kw):
+                call_order.append("checkout_create")
+                posted_payloads.append(json.loads(data or "{}"))
+                return FakeResp({"checkout_session_id": "oaics_team_free"})
+
+            def close(self):
+                pass
+
+        acc = {"id": 88, "email": "teamfree@e.test", "access_token": "tok"}
+        with patch("core.chatgpt_plan.normalize_token", return_value="tok"), \
+             patch("core.chatgpt_plan.token_claims", return_value={"token_expired": False}), \
+             patch("core.region_proxy.adopt_pool_exit", return_value=("", "")), \
+             patch("core.session.BrowserSession", FakeEnv):
+            res = single_seat.probe_single_seat(acc)
+
+        self.assertEqual(call_order, ["accounts_check", "checkout_create", "checkout_detail"])
+        self.assertEqual(len(posted_payloads), 1)
+        self.assertEqual(
+            posted_payloads[0].get("promo_campaign"),
+            {"promo_campaign_id": "team-1-month-free", "is_coupon_from_query_param": False},
+        )
+        self.assertNotIn("promo_code", posted_payloads[0])
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["supported"])
+        self.assertTrue(res["free_trial"])
+        self.assertEqual(res["checkout_discount_pct"], 100.0)
+        self.assertEqual(res["checkout_campaign"], "team-1-month-free")
+        self.assertEqual(res["checkout_discount_label"], "Try Business free for 1 month")
+
+    def test_probe_falls_back_when_team_campaign_checkout_rejected_or_missing_min(self):
+        posted_payloads = []
+
+        class FakeResp:
+            def __init__(self, payload, status_code=200):
+                self._p = payload
+                self.status_code = status_code
+                self.text = json.dumps(payload)
+
+            def json(self):
+                return self._p
+
+        class FakeEnvReject:
+            exit_geo = {"country": "US"}
+            blocked_until = 0.0
+            blocked_reason = ""
+
+            def __init__(self, **_kw):
+                pass
+
+            def js_timezone_offset_min(self):
+                return -480
+
+            def get_chatgpt_navigate_headers(self, **_kw):
+                return {}
+
+            def get_chatgpt_headers(self, **_kw):
+                return {}
+
+            def get(self, url, **_kw):
+                if "accounts/check/v4-2023-04-27" in url:
+                    return FakeResp({
+                        "accounts": {
+                            "default": {
+                                "account": {"account_id": "acc-r", "plan_type": "free"},
+                                "entitlement": {"subscription_plan": "chatgptfreeplan", "has_active_subscription": False},
+                                "has_eligible_promotion": True,
+                                "eligible_promo_campaigns": {
+                                    "team": {"id": "team-1-month-free", "metadata": {"plan_name": "chatgptteamplan"}},
+                                },
+                            }
+                        }
+                    })
+                if "payments/checkout/openai_llc/oaics_plain" in url:
+                    return FakeResp({
+                        "business_minimum_seats": 1,
+                        "checkout_state": {
+                            "currency": "usd",
+                            "total": {"subtotal": {"minorUnitsAmount": 5000}, "discount": {"minorUnitsAmount": 0}, "total": {"minorUnitsAmount": 5000}},
+                        },
+                    })
+                return FakeResp({})
+
+            def post(self, url, data=None, **_kw):
+                body = json.loads(data or "{}")
+                posted_payloads.append(body)
+                if body.get("promo_campaign"):
+                    self.blocked_until = 9999999999.0
+                    return FakeResp({"detail": "campaign not eligible in region"}, status_code=400)
+                return FakeResp({"checkout_session_id": "oaics_plain"})
+
+            def close(self):
+                pass
+
+        acc = {"id": 89, "email": "fb@e.test", "access_token": "tok"}
+        with patch("core.chatgpt_plan.normalize_token", return_value="tok"), \
+             patch("core.chatgpt_plan.token_claims", return_value={"token_expired": False}), \
+             patch("core.region_proxy.adopt_pool_exit", return_value=("", "")), \
+             patch("core.session.BrowserSession", FakeEnvReject):
+            res = single_seat.probe_single_seat(acc)
+
+        self.assertEqual(len(posted_payloads), 2)
+        self.assertIn("promo_campaign", posted_payloads[0])
+        self.assertNotIn("promo_campaign", posted_payloads[1])
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["supported"])
+        self.assertFalse(res["free_trial"])
+        self.assertEqual(res["checkout_campaign"], "")
+        self.assertIn("team", res["eligible_promo_campaigns"])
+
+        # 场景 2：带活动建出的 session 返回 0 元但缺少 business_minimum_seats，补建普通 session 读席位并保留免费报价
+        class FakeEnvMissingMin(FakeEnvReject):
+            def get(self, url, **_kw):
+                if "payments/checkout/openai_llc/oaics_camp" in url:
+                    return FakeResp({
+                        "checkout_state": {
+                            "currency": "usd",
+                            "total": {"subtotal": {"minorUnitsAmount": 5000}, "discount": {"minorUnitsAmount": 5000}, "total": {"minorUnitsAmount": 0}},
+                        },
+                    })
+                return super().get(url, **_kw)
+
+            def post(self, url, data=None, **_kw):
+                body = json.loads(data or "{}")
+                if body.get("promo_campaign"):
+                    return FakeResp({"checkout_session_id": "oaics_camp"})
+                return FakeResp({"checkout_session_id": "oaics_plain"})
+
+        with patch("core.chatgpt_plan.normalize_token", return_value="tok"), \
+             patch("core.chatgpt_plan.token_claims", return_value={"token_expired": False}), \
+             patch("core.region_proxy.adopt_pool_exit", return_value=("", "")), \
+             patch("core.session.BrowserSession", FakeEnvMissingMin):
+            res2 = single_seat.probe_single_seat(acc)
+
+        self.assertTrue(res2["ok"])
+        self.assertTrue(res2["supported"])
+        self.assertEqual(res2["minimum_seats"], 1)
+        self.assertTrue(res2["free_trial"])
+        self.assertEqual(res2["checkout_discount_pct"], 100.0)
+        self.assertEqual(res2["checkout_campaign"], "team-1-month-free")
+
+    def test_probe_clears_circuit_breaker_if_accounts_check_fails(self):
+        breaker_seen_at_post = []
+
+        class FakeResp:
+            def __init__(self, payload, status_code=200):
+                self._p = payload
+                self.status_code = status_code
+                self.text = json.dumps(payload)
+
+            def json(self):
+                return self._p
+
+        class FakeEnvBreaker:
+            exit_geo = {"country": "US"}
+            blocked_until = 0.0
+            blocked_reason = ""
+
+            def __init__(self, **_kw):
+                pass
+
+            def js_timezone_offset_min(self):
+                return -480
+
+            def get_chatgpt_navigate_headers(self, **_kw):
+                return {}
+
+            def get_chatgpt_headers(self, **_kw):
+                return {}
+
+            def get(self, url, **_kw):
+                if "accounts/check/v4-2023-04-27" in url:
+                    self.blocked_until = 9999999999.0
+                    self.blocked_reason = "HTTP 403"
+                    return FakeResp({"detail": "blocked"}, status_code=403)
+                if "payments/checkout/openai_llc" in url:
+                    return FakeResp({
+                        "business_minimum_seats": 1,
+                        "checkout_state": {"currency": "usd", "total": {"total": {"minorUnitsAmount": 5000}}},
+                    })
+                return FakeResp({})
+
+            def post(self, url, **_kw):
+                breaker_seen_at_post.append((self.blocked_until, self.blocked_reason))
+                return FakeResp({"checkout_session_id": "oaics_ok"})
+
+            def close(self):
+                pass
+
+        acc = {"id": 90, "email": "brk@e.test", "access_token": "tok"}
+        with patch("core.chatgpt_plan.normalize_token", return_value="tok"), \
+             patch("core.chatgpt_plan.token_claims", return_value={"token_expired": False}), \
+             patch("core.region_proxy.adopt_pool_exit", return_value=("", "")), \
+             patch("core.session.BrowserSession", FakeEnvBreaker):
+            res = single_seat.probe_single_seat(acc)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(breaker_seen_at_post, [(0.0, "")])
+
 
 if __name__ == "__main__":
     unittest.main()

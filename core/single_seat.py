@@ -73,7 +73,8 @@ def checkout_headers(env: Any, token: str, claims: dict | None = None) -> dict:
 
 def build_create_payload(workspace: str, seats: int, country: str,
                          currency: str, promo: str = "",
-                         attempt_id: str = "", ui_mode: str = "custom") -> dict:
+                         attempt_id: str = "", ui_mode: str = "custom",
+                         campaign: str | dict | None = None) -> dict:
     """创建 checkout session 的请求体。
 
     seat_quantities 把席位拆成 default（ChatGPT）和 prolite 两类。
@@ -81,6 +82,9 @@ def build_create_payload(workspace: str, seats: int, country: str,
 
     ui_mode 必须是 custom：hosted 模式下服务端不返回 business_minimum_seats
     （实测过，字段整个不出现），而且 hosted 对任何账号都拒绝 1 席。
+
+    campaign：账号自身在 accounts/check 具备的 Team/Business 促销活动 ID
+    （如 team-1-month-free）；与 promo_code 互斥，不消耗优惠码池。
     """
     attempt_id = attempt_id or str(uuid.uuid4())
     payload = {
@@ -104,7 +108,61 @@ def build_create_payload(workspace: str, seats: int, country: str,
     }
     if promo:
         payload["promo_code"] = promo
+    elif campaign:
+        if isinstance(campaign, dict):
+            payload["promo_campaign"] = dict(campaign)
+        elif isinstance(campaign, str) and campaign.strip():
+            payload["promo_campaign"] = {
+                "promo_campaign_id": campaign.strip(),
+                "is_coupon_from_query_param": False,
+            }
     return payload
+
+
+def extract_team_promo_campaign(campaigns: dict | None) -> tuple[str, str]:
+    """从 accounts/check 的 eligible_promo_campaigns 提取适用于 Team/Business 的活动 ID 与展示文案。
+
+    与 ChatGPT 前端一致：
+      - 优先读 campaigns["team"] / campaigns["business"]
+      - 其次扫描任意 metadata.plan_name == "chatgptteamplan" 的条目
+      - 若显式标注了其它 plan_name（如 chatgptplusplan / chatgptgoplan），绝不误用于 Team 结账
+    返回 (campaign_id, title_or_label)。
+    """
+    if not isinstance(campaigns, dict) or not campaigns:
+        return "", ""
+
+    def _parse_entry(entry: Any, *, require_team_plan: bool) -> tuple[str, str]:
+        if isinstance(entry, str):
+            return (entry.strip(), "") if not require_team_plan else ("", "")
+        if not isinstance(entry, dict):
+            return "", ""
+        meta = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+        plan_name = str(meta.get("plan_name") or "").strip().lower()
+        if require_team_plan:
+            if plan_name != "chatgptteamplan":
+                return "", ""
+        elif plan_name and plan_name != "chatgptteamplan":
+            return "", ""
+        cid = str(entry.get("id") or meta.get("promo_campaign_id") or "").strip()
+        if not cid:
+            return "", ""
+        label = str(meta.get("title") or meta.get("promotion_type_label") or "").strip()
+        return cid, label
+
+    for key in ("team", "business"):
+        if key in campaigns:
+            cid, label = _parse_entry(campaigns.get(key), require_team_plan=False)
+            if cid:
+                return cid, label
+
+    for key, entry in campaigns.items():
+        if key in ("team", "business"):
+            continue
+        cid, label = _parse_entry(entry, require_team_plan=True)
+        if cid:
+            return cid, label
+
+    return "", ""
 
 
 def _extract_minor_amount(box: Any, currency: str = "") -> int | None:
@@ -492,6 +550,12 @@ def _fetch_plan_check_in_session(env: Any, token: str, claims: dict,
     except Exception as exc:  # noqa: BLE001 - 附加检查绝不能打断席位探测
         logger.debug("[单席位] 同会话顺带查套餐促销跳过/失败：%s", exc)
         return None
+    finally:
+        # accounts/check 若偶发 403/429 不能把同会话熔断掉，以免阻断后续 checkout 建单
+        if hasattr(env, "blocked_until"):
+            env.blocked_until = 0.0
+        if hasattr(env, "blocked_reason"):
+            env.blocked_reason = ""
 
 
 def read_checkout_detail(env: Any, headers: dict, session_id: str,
@@ -680,28 +744,77 @@ def probe_single_seat(account: dict, *, timeout: float = 45.0) -> dict:
         env.blocked_until = 0.0
         env.blocked_reason = ""
 
+        # 先在同会话拉一次 accounts/check，拿到 #pricing 对应的套餐促销活动（Plus/Go/Business）。
+        # 若账号具备 Team/Business 活动（如 team-1-month-free），下面建 checkout 时顺带传入
+        # 对应活动（与 ChatGPT 官网前端一致），即可直接测出真实折后价 / 0 元首月免费；
+        # 全程不传优惠码、不消耗优惠码池。
+        plan_check = _fetch_plan_check_in_session(env, token, claims, timeout=min(timeout, 15.0))
+        if isinstance(plan_check, dict) and plan_check.get("ok"):
+            out["plan_check"] = plan_check
+            out["eligible_promo_campaigns"] = plan_check.get("eligible_promo_campaigns") or {}
+            out["plus_trial_eligible"] = bool(plan_check.get("plus_trial_eligible"))
+        team_campaign_id, team_campaign_label = extract_team_promo_campaign(
+            out["eligible_promo_campaigns"]
+        )
+
         headers = checkout_headers(env, token, claims)
-        attempt_id = str(uuid.uuid4())
-        payload = build_create_payload(
-            f"probe-{attempt_id[:8]}", 2, country, currency,
-            attempt_id=attempt_id)
-        try:
-            resp = env.post(CHECKOUT_CREATE, headers=headers,
-                            data=json.dumps(payload), timeout=timeout)
-        except Exception as exc:  # noqa: BLE001
-            out["error"] = f"创建 checkout 失败：{type(exc).__name__}: {exc}"
-            return out
-        if resp.status_code != 200:
-            out["error"] = f"创建 checkout HTTP {resp.status_code}: {(resp.text or '')[:160]}"
-            return out
-        try:
-            created = resp.json() or {}
-            sid = str(created.get("checkout_session_id") or "")
-        except Exception:  # noqa: BLE001
-            out["error"] = "创建响应不是 JSON"
-            return out
-        if not sid:
-            out["error"] = "创建成功但没拿到 checkout_session_id"
+
+        def _create_session(active_campaign: str = "") -> tuple[dict | None, str, str]:
+            attempt_id = str(uuid.uuid4())
+            payload = build_create_payload(
+                f"probe-{attempt_id[:8]}", 2, country, currency,
+                attempt_id=attempt_id, campaign=active_campaign or None)
+            try:
+                resp = env.post(CHECKOUT_CREATE, headers=headers,
+                                data=json.dumps(payload), timeout=timeout)
+            except Exception as exc:  # noqa: BLE001
+                return None, "", f"创建 checkout 失败：{type(exc).__name__}: {exc}"
+            if resp.status_code != 200:
+                return None, "", f"创建 checkout HTTP {resp.status_code}: {(resp.text or '')[:160]}"
+            try:
+                c = resp.json() or {}
+                s = str(c.get("checkout_session_id") or "")
+            except Exception:  # noqa: BLE001
+                return None, "", "创建响应不是 JSON"
+            if not s:
+                return None, "", "创建成功但没拿到 checkout_session_id"
+            return c, s, ""
+
+        def _read_pricing(detail_obj: dict | None, created_obj: dict | None,
+                          session_id: str) -> dict:
+            p = parse_checkout_pricing(detail_obj, fallback=created_obj)
+            if p["free_trial"] is None and isinstance(detail_obj, dict):
+                pk = str(
+                    detail_obj.get("publishable_key")
+                    or (created_obj or {}).get("publishable_key")
+                    or ""
+                ).strip()
+                cs = str(
+                    detail_obj.get("client_secret")
+                    or (created_obj or {}).get("client_secret")
+                    or ""
+                ).strip()
+                if pk and session_id.startswith("cs_"):
+                    stripe_page = read_stripe_payment_page(
+                        env, session_id, pk, cs, timeout=min(timeout, 25.0))
+                    if stripe_page:
+                        p = parse_checkout_pricing(
+                            detail_obj, fallback=created_obj, stripe_page=stripe_page)
+            return p
+
+        applied_campaign = team_campaign_id
+        created, sid, create_err = _create_session(applied_campaign)
+        if create_err and applied_campaign:
+            logger.warning(
+                "[单席位] 携带活动 %s 创建 checkout 失败（%s），回退无活动建单重探",
+                applied_campaign, create_err,
+            )
+            env.blocked_until = 0.0
+            env.blocked_reason = ""
+            applied_campaign = ""
+            created, sid, create_err = _create_session("")
+        if create_err or not created or not sid:
+            out["error"] = create_err or "创建 checkout 失败"
             return out
 
         detail = read_checkout_detail(env, headers, sid, timeout=timeout)
@@ -711,18 +824,38 @@ def probe_single_seat(account: dict, *, timeout: float = 45.0) -> dict:
                 minimum = int(detail.get("business_minimum_seats"))
             except (TypeError, ValueError):
                 minimum = None
+        pricing = _read_pricing(detail, created, sid)
+
+        # 若携带活动建出的 session 缺失 business_minimum_seats，补建一次普通 session 读取席位下限，
+        # 同时尽量保留已拿到的活动报价（避免既有活动折扣被普通报价覆盖）。
+        if minimum is None and applied_campaign:
+            logger.warning(
+                "[单席位] 活动 %s 的 checkout 详情缺少 business_minimum_seats，补建普通 session 读取席位下限",
+                applied_campaign,
+            )
+            env.blocked_until = 0.0
+            env.blocked_reason = ""
+            fb_created, fb_sid, fb_err = _create_session("")
+            if not fb_err and fb_created and fb_sid:
+                fb_detail = read_checkout_detail(env, headers, fb_sid, timeout=timeout)
+                if isinstance(fb_detail, dict):
+                    try:
+                        minimum = int(fb_detail.get("business_minimum_seats"))
+                    except (TypeError, ValueError):
+                        minimum = None
+                if pricing["free_trial"] is None:
+                    pricing = _read_pricing(fb_detail, fb_created, fb_sid)
+                    applied_campaign = ""
+
         if minimum is None:
             out["error"] = "读不到 business_minimum_seats"
             return out
-        pricing = parse_checkout_pricing(detail, fallback=created)
-        if pricing["free_trial"] is None and isinstance(detail, dict):
-            pk = str(detail.get("publishable_key") or created.get("publishable_key") or "").strip()
-            cs = str(detail.get("client_secret") or created.get("client_secret") or "").strip()
-            if pk and sid.startswith("cs_"):
-                stripe_page = read_stripe_payment_page(
-                    env, sid, pk, cs, timeout=min(timeout, 25.0))
-                if stripe_page:
-                    pricing = parse_checkout_pricing(detail, fallback=created, stripe_page=stripe_page)
+
+        has_real_discount = (
+            pricing["free_trial"] is True
+            or (pricing["checkout_discount_pct"] is not None and float(pricing["checkout_discount_pct"]) > 0)
+            or (pricing["checkout_discount_minor"] is not None and int(pricing["checkout_discount_minor"]) > 0)
+        )
         out["ok"] = True
         out["minimum_seats"] = minimum
         out["supported"] = minimum <= 1
@@ -734,21 +867,22 @@ def probe_single_seat(account: dict, *, timeout: float = 45.0) -> dict:
         out["checkout_discount_minor"] = pricing["checkout_discount_minor"]
         out["checkout_discount_amount"] = pricing["checkout_discount_amount"]
         out["checkout_discount_pct"] = pricing["checkout_discount_pct"]
-        out["checkout_discount_label"] = pricing["checkout_discount_label"]
+        out["checkout_discount_label"] = (
+            pricing["checkout_discount_label"]
+            or (team_campaign_label if (applied_campaign and has_real_discount) else "")
+        )[:120]
         out["checkout_currency"] = pricing["checkout_currency"] or currency
-        out["checkout_campaign"] = pricing["checkout_campaign"]
-        # 同会话顺带拉一次 accounts/check，把 #pricing 对应的套餐促销活动（Plus/Go/Business）一并带回
-        plan_check = _fetch_plan_check_in_session(env, token, claims, timeout=min(timeout, 15.0))
-        if isinstance(plan_check, dict) and plan_check.get("ok"):
-            out["plan_check"] = plan_check
-            out["eligible_promo_campaigns"] = plan_check.get("eligible_promo_campaigns") or {}
-            out["plus_trial_eligible"] = bool(plan_check.get("plus_trial_eligible"))
+        out["checkout_campaign"] = (
+            pricing["checkout_campaign"]
+            or (applied_campaign if has_real_discount else "")
+        )
         logger.info(
-            "[单席位] 账号 %s 探测结果：min=%s 支持1席=%s 首月免费=%s 折扣=%s%% 支付价=%s %s 促销=%s（出口 %s/%s）",
+            "[单席位] 账号 %s 探测结果：min=%s 支持1席=%s 首月免费=%s 折扣=%s%% 支付价=%s %s 活动=%s 促销=%s（出口 %s/%s）",
             account.get("email") or account.get("id"),
             minimum, out["supported"], out["free_trial"],
             out["checkout_discount_pct"],
             out["checkout_total_amount"], out["checkout_currency"],
+            out["checkout_campaign"] or "-",
             list((out.get("eligible_promo_campaigns") or {}).keys()),
             country, currency,
         )
