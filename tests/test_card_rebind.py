@@ -192,5 +192,135 @@ class EnqueueGuardTest(unittest.TestCase):
         claim.assert_called_once()
 
 
+class PerProxyParallelTest(unittest.TestCase):
+    """不同代理并行、同一代理严格串行且不队头阻塞。"""
+
+    def test_different_proxies_parallel_same_proxy_serialized(self):
+        import threading
+        import time
+        from core import card_rebind_service as svc
+
+        active_by_proxy: dict[str, int] = {}
+        max_total = 0
+        max_per_proxy: dict[str, int] = {}
+        both_started = threading.Event()
+        release_first_wave = threading.Event()
+        mu = threading.Lock()
+        running_ids: set[int] = set()
+
+        def fake_run(*, account_id, email, card_id, proxy, trigger, skip_last4s=None):
+            pkey = svc._proxy_concurrency_key(proxy)
+            with mu:
+                running_ids.add(account_id)
+                nonlocal max_total
+                max_total = max(max_total, len(running_ids))
+                active_by_proxy[pkey] = active_by_proxy.get(pkey, 0) + 1
+                max_per_proxy[pkey] = max(max_per_proxy.get(pkey, 0), active_by_proxy[pkey])
+                if len(running_ids) >= 2:
+                    both_started.set()
+            if account_id in (101, 103):
+                both_started.wait(timeout=3.0)
+                release_first_wave.wait(timeout=3.0)
+            else:
+                time.sleep(0.02)
+            with mu:
+                running_ids.discard(account_id)
+                active_by_proxy[pkey] -= 1
+            return {"ok": True, "status": "success", "card_label": "VCC-5762"}
+
+        # 顺序入队：[proxyA #101, proxyA #102, proxyB #103]
+        # 期望 #101 和 #103 并行启动（跳过被 proxyA 占用的 #102），#102 等 #101 结束后才跑
+        with patch.object(svc._cfg, "CARD_REBIND_WORKERS", 2), \
+             patch.object(svc._cfg, "CARD_REBIND_PROXY_MODE", "saved"), \
+             patch("core.db.claim_account_card_rebind", return_value=True), \
+             patch.object(svc, "_append_log"), \
+             patch.object(svc, "_run_card_rebind", side_effect=fake_run):
+            r1 = svc.enqueue_account_card_rebind(
+                account_id=101, email="a1@test", card_id="c", proxy="http://u:p@1.1.1.1:6611")
+            r2 = svc.enqueue_account_card_rebind(
+                account_id=102, email="a2@test", card_id="c", proxy="http://u:p@1.1.1.1:6611")
+            r3 = svc.enqueue_account_card_rebind(
+                account_id=103, email="b1@test", card_id="c", proxy="http://u:p@2.2.2.2:6611")
+            self.assertTrue(both_started.wait(timeout=3.0), "不同代理的 #101 和 #103 应当并行启动")
+            self.assertEqual(max_per_proxy.get("1.1.1.1:6611", 0), 1, "同一代理不能并发")
+            release_first_wave.set()
+            res = [r["future"].result(timeout=5.0) for r in (r1, r2, r3)]
+
+        self.assertTrue(all(x["ok"] for x in res))
+        self.assertEqual(max_total, 2)
+        self.assertEqual(max_per_proxy["1.1.1.1:6611"], 1)
+        self.assertEqual(max_per_proxy["2.2.2.2:6611"], 1)
+
+    def test_skip_last4s_db_precheck(_self):
+        from core import card_rebind_service as svc
+
+        with patch("core.db.mark_account_card_rebind_running", return_value=True), \
+             patch("core.db.get_account", return_value={"id": 18, "pay_card_label": "VCC-8361"}), \
+             patch("core.db.update_account_card_rebind") as upd, \
+             patch.object(svc, "resolve_target_card") as resolve, \
+             patch.object(svc, "log_path", return_value=Path(tempfile.gettempdir()) / "rebind-skip-test.log"):
+            res = svc._run_card_rebind(
+                account_id=18, email="skip@test", card_id="c5762",
+                proxy=None, trigger="manual", skip_last4s=["8361", "5762"],
+            )
+        _self.assertTrue(res["ok"])
+        _self.assertTrue(res.get("skipped"))
+        _self.assertEqual(res["card_label"], "VCC-8361")
+        resolve.assert_not_called()
+        upd.assert_called_once()
+
+
+class ElementsLocatorFixTest(unittest.TestCase):
+    """_fill_frame_field 优先使用 Locator，规避 CloakBrowser ElementHandle.click 报错。"""
+
+    def test_fill_frame_field_prefers_locator(self):
+        from core.elements_checkout import _fill_frame_field
+
+        loc = MagicMock()
+        loc.first = loc
+        loc.input_value.return_value = "5556 5979 0215 5762"
+        frame = MagicMock()
+        frame.locator.return_value = loc
+
+        got = _fill_frame_field(frame, "#payment-numberInput", "5556597902155762", label="card_number")
+        self.assertEqual(got, "5556 5979 0215 5762")
+        frame.locator.assert_called_once_with("#payment-numberInput")
+        frame.wait_for_selector.assert_not_called()
+        loc.wait_for.assert_called_once()
+        loc.click.assert_called_once()
+        loc.type.assert_called_once_with("5556597902155762", delay=120)
+
+
+class ProxyReplacementTest(unittest.TestCase):
+    """失效代理按名称替换，且同主机旧端口自动升级到代理池启用端口。"""
+
+    def test_replaces_proxy_by_pool_name(self):
+        from core import card_rebind_service as svc
+        from webui import proxy_pool as pp
+
+        lines = [
+            "http://u:p@198.51.100.10:48901#Proxy-Old",
+            "http://u:p@203.0.113.20:6611#Proxy-New",
+        ]
+        with patch.object(svc._cfg, "CARD_REBIND_PROXY_MODE", "saved"), \
+             patch.object(svc._cfg, "CARD_REBIND_PROXY_REPLACEMENTS", "Proxy-Old=Proxy-New"), \
+             patch.object(pp, "_current_lines", return_value=lines):
+            got = svc._target_proxy("http://u:p@198.51.100.10:48901")
+            pkey = svc._proxy_concurrency_key("http://u:p@198.51.100.10:48901")
+        self.assertEqual(got, "http://u:p@203.0.113.20:6611")
+        self.assertEqual(pkey, "203.0.113.20:6611")
+
+    def test_upgrades_stale_port_for_same_host(self):
+        from core import card_rebind_service as svc
+        from webui import proxy_pool as pp
+
+        lines = ["http://u:p@203.0.113.20:6611#Proxy-New"]
+        with patch.object(svc._cfg, "CARD_REBIND_PROXY_MODE", "saved"), \
+             patch.object(svc._cfg, "CARD_REBIND_PROXY_REPLACEMENTS", ""), \
+             patch.object(pp, "_current_lines", return_value=lines):
+            got = svc._target_proxy("http://u:p@203.0.113.20:48901")
+        self.assertEqual(got, "http://u:p@203.0.113.20:6611")
+
+
 if __name__ == "__main__":
     unittest.main()

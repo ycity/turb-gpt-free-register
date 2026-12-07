@@ -17,8 +17,9 @@ import logging
 import threading
 import time
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from config import card_rebind as _cfg
 from core import db
@@ -36,28 +37,70 @@ def _int_setting(name: str, default: int, lower: int, upper: int) -> int:
 
 
 _MAX_WORKERS = 4
-_WORKERS = _int_setting("CARD_REBIND_WORKERS", 1, 1, _MAX_WORKERS)
+_WORKERS = _int_setting("CARD_REBIND_WORKERS", 3, 1, _MAX_WORKERS)
 _QUEUE_LIMIT = _int_setting("CARD_REBIND_QUEUE_LIMIT", 50, _WORKERS, 5000)
 _EXECUTOR = ThreadPoolExecutor(max_workers=_MAX_WORKERS, thread_name_prefix="card-rebind")
 _RUNNING: set[int] = set()
+_ACTIVE_PROXIES: set[str] = set()
+_PENDING: list[dict] = []
 _OUTSTANDING = 0
 _LOCK = threading.Condition()
+# 仅保护 CloakBrowser 启动瞬间，避免首次 patch_browser/ensure_binary 并发竞争
+_CLOAK_LAUNCH_LOCK = threading.Lock()
 _LOG_DIR = Path(__file__).resolve().parent.parent / "注册日志"
+
+
+def _dispatch_locked() -> None:
+    """在持有 _LOCK 时拉起可运行的待处理任务：不同代理并行，同一代理串行。"""
+    while len(_RUNNING) < _WORKERS and _PENDING:
+        pick_idx = -1
+        for i, job in enumerate(_PENDING):
+            pkey = job["proxy_key"]
+            if not pkey or pkey not in _ACTIVE_PROXIES:
+                pick_idx = i
+                break
+        if pick_idx < 0:
+            break
+        job = _PENDING.pop(pick_idx)
+        acc_id = int(job["account_id"])
+        pkey = job["proxy_key"]
+        _RUNNING.add(acc_id)
+        if pkey:
+            _ACTIVE_PROXIES.add(pkey)
+        try:
+            _EXECUTOR.submit(_run_card_rebind_job, job)
+        except Exception as exc:  # noqa: BLE001
+            _RUNNING.discard(acc_id)
+            if pkey:
+                _ACTIVE_PROXIES.discard(pkey)
+            global _OUTSTANDING
+            _OUTSTANDING = max(0, _OUTSTANDING - 1)
+            err = f"{type(exc).__name__}: {exc}"
+            try:
+                db.update_account_card_rebind(
+                    acc_id, {"ok": False, "status": "failed", "error": err})
+            except Exception:  # noqa: BLE001
+                pass
+            if not job["future"].done():
+                job["future"].set_result({"ok": False, "status": "failed", "error": err})
 
 
 def apply_settings() -> dict:
     global _WORKERS, _QUEUE_LIMIT
-    workers = _int_setting("CARD_REBIND_WORKERS", 1, 1, _MAX_WORKERS)
+    workers = _int_setting("CARD_REBIND_WORKERS", 3, 1, _MAX_WORKERS)
     queue_limit = _int_setting("CARD_REBIND_QUEUE_LIMIT", 50, workers, 5000)
     with _LOCK:
         _WORKERS = workers
         _QUEUE_LIMIT = queue_limit
+        _dispatch_locked()
         _LOCK.notify_all()
         return {
             "workers": _WORKERS,
             "queue_limit": _QUEUE_LIMIT,
             "running": len(_RUNNING),
+            "pending": len(_PENDING),
             "outstanding": _OUTSTANDING,
+            "active_proxies": sorted(_ACTIVE_PROXIES),
         }
 
 
@@ -97,13 +140,114 @@ def _normalize_proxy(proxy: str | None) -> str | None:
     return None
 
 
+def _parse_proxy_replacements() -> dict[str, str]:
+    raw = str(getattr(_cfg, "CARD_REBIND_PROXY_REPLACEMENTS", "") or "").strip()
+    if not raw:
+        return {}
+    out: dict[str, str] = {}
+    for item in raw.replace("，", ",").split(","):
+        part = item.strip()
+        if not part or "=" not in part:
+            continue
+        src, dst = part.split("=", 1)
+        src, dst = src.strip(), dst.strip()
+        if src and dst:
+            out[src.lower()] = dst
+    return out
+
+
+def _apply_proxy_replacement(url: str | None) -> str | None:
+    """按代理池名称替换失效代理（CARD_REBIND_PROXY_REPLACEMENTS），并自动刷新同主机最新端口。"""
+    if not url:
+        return url
+    try:
+        from config.proxy import normalize_proxy_url, split_proxy_pool_line
+        from webui import proxy_pool as pp
+    except Exception:  # noqa: BLE001
+        return url
+
+    replacements = _parse_proxy_replacements()
+    try:
+        saved_host = (urlsplit(url).hostname or "").strip().lower()
+    except Exception:  # noqa: BLE001
+        saved_host = ""
+
+    # 1) 优先按完整 URL 反查代理名，查不到时按同 host 匹配（兼容端口更新）
+    name = ""
+    try:
+        name = pp.name_of_proxy(url) or ""
+    except Exception:  # noqa: BLE001
+        name = ""
+
+    host_enabled_url = ""
+    host_name = ""
+    try:
+        for raw_line in pp._current_lines():
+            item_url, item_name, enabled = split_proxy_pool_line(raw_line)
+            if not item_url:
+                continue
+            norm_item = normalize_proxy_url(item_url)
+            item_host = (urlsplit(norm_item).hostname or "").strip().lower()
+            if saved_host and item_host == saved_host:
+                if not host_name and item_name:
+                    host_name = item_name.strip()
+                if enabled and not host_enabled_url:
+                    host_enabled_url = norm_item
+    except Exception:  # noqa: BLE001
+        pass
+
+    effective_name = name or host_name
+    if effective_name and replacements:
+        target_name = replacements.get(effective_name.lower())
+        if target_name:
+            try:
+                resolved = pp.resolve_by_name(target_name)
+                if resolved:
+                    return _normalize_proxy(resolved) or url
+            except Exception:  # noqa: BLE001
+                pass
+
+    # 2) 无显式替换规则时，若同主机在代理池里已有启用的新端口则自动升级
+    if host_enabled_url and host_enabled_url != url:
+        return _normalize_proxy(host_enabled_url) or url
+    return url
+
+
 def _target_proxy(proxy: str | None) -> str | None:
     mode = str(getattr(_cfg, "CARD_REBIND_PROXY_MODE", "saved") or "saved").strip().lower()
     if mode not in {"saved", "pool"}:
         raise ValueError(f"CARD_REBIND_PROXY_MODE={mode!r} 无效，可选 saved / pool")
     if mode == "pool":
         return None
-    return _normalize_proxy(proxy)
+    norm = _normalize_proxy(proxy)
+    return _apply_proxy_replacement(norm) if norm else None
+
+
+def _proxy_concurrency_key(proxy: str | None) -> str:
+    """提取代理互斥键（host:port）：同代理串行、不同代理并行。"""
+    try:
+        target = _target_proxy(proxy)
+    except Exception:  # noqa: BLE001 - 非法模式交由执行期抛出
+        return ""
+    if not target:
+        return ""
+    parsed = urlsplit(target)
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return target.lower()
+    return f"{host}:{parsed.port}" if parsed.port else host
+
+
+def _normalize_last4_set(values) -> set[str]:
+    if not values:
+        return set()
+    parts = values.replace("，", ",").split(",") if isinstance(values, str) else list(values)
+    out: set[str] = set()
+    for p in parts:
+        digits = "".join(ch for ch in str(p or "") if ch.isdigit())
+        if len(digits) >= 4:
+            out.add(digits[-4:])
+    return out
 
 
 def _blacklist_last4s() -> set[str]:
@@ -257,18 +401,48 @@ def _make_captcha_solver(ua: str):
     return _solve
 
 
-def _run_card_rebind(*, account_id: int, email: str, card_id: str,
-                     proxy: str | None, trigger: str) -> dict:
+def _run_card_rebind_job(job: dict) -> dict:
+    """工作线程入口：执行单个换绑任务并在结束时释放代理互斥键和 worker 槽位。"""
     global _OUTSTANDING
+    acc_id = int(job["account_id"])
+    pkey = job["proxy_key"]
+    fut: Future = job["future"]
+    try:
+        res = _run_card_rebind(
+            account_id=acc_id,
+            email=job["email"],
+            card_id=job["card_id"],
+            proxy=job["proxy"],
+            trigger=job["trigger"],
+            skip_last4s=job.get("skip_last4s"),
+        )
+        if not fut.done():
+            fut.set_result(res)
+        return res
+    except Exception as exc:  # noqa: BLE001 - 兜底防 future 悬空
+        res = {"ok": False, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+        if not fut.done():
+            fut.set_result(res)
+        return res
+    finally:
+        with _LOCK:
+            _RUNNING.discard(acc_id)
+            if pkey:
+                _ACTIVE_PROXIES.discard(pkey)
+            _OUTSTANDING = max(0, _OUTSTANDING - 1)
+            _dispatch_locked()
+            _LOCK.notify_all()
+
+
+def _run_card_rebind(*, account_id: int, email: str, card_id: str,
+                     proxy: str | None, trigger: str,
+                     skip_last4s=None) -> dict:
     fh: logging.FileHandler | None = None
     browser = None
+    ant_page_cm = None
     root_logger = logging.getLogger()
     thread_name = threading.current_thread().name
     try:
-        with _LOCK:
-            while len(_RUNNING) >= _WORKERS:
-                _LOCK.wait()
-            _RUNNING.add(int(account_id))
         if not db.mark_account_card_rebind_running(account_id):
             return {"ok": False, "status": "failed", "error": "账号已删除或换绑状态已被重置"}
         log_file = log_path(email)
@@ -279,9 +453,24 @@ def _run_card_rebind(*, account_id: int, email: str, card_id: str,
         fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"))
         fh.addFilter(lambda record: record.threadName == thread_name)
         root_logger.addHandler(fh)
-        logger.info("[换绑] 开始：email=%s card=%s trigger=%s", email, card_id or "黑名单默认", trigger)
+        skip_set = _normalize_last4_set(skip_last4s)
+        logger.info("[换绑] 开始：email=%s card=%s trigger=%s skip=%s",
+                    email, card_id or "黑名单默认", trigger, sorted(skip_set) or "-")
 
         acc = db.get_account(account_id) or {}
+        if skip_set:
+            existing_label = str(acc.get("pay_card_label") or "").strip()
+            existing_digits = "".join(ch for ch in existing_label if ch.isdigit())
+            existing_tail = existing_digits[-4:] if len(existing_digits) >= 4 else ""
+            if existing_tail and existing_tail in skip_set:
+                msg = f"当前卡已是 {existing_label}，按规则跳过换绑"
+                db.update_account_card_rebind(account_id, {
+                    "ok": True, "status": "success", "card_label": existing_label,
+                    "message": msg,
+                    "checked_at": datetime.now().isoformat(timespec="seconds")})
+                _append_log(email, f"[换绑] {msg}")
+                return {"ok": True, "status": "success", "skipped": True, "card_label": existing_label}
+
         token = str(acc.get("access_token") or "").strip()
         if not token:
             raise ValueError("账号没有 access_token，无法定位工作区")
@@ -329,26 +518,58 @@ def _run_card_rebind(*, account_id: int, email: str, card_id: str,
         )
         url = billing_url(ws, ws_name)
 
-        # 4) CloakBrowser + cookie 注入 + SSO
+        # 4) 浏览器 + cookie 注入 + SSO
+        #    CARD_REBIND_DRIVER=ant 时用 Ant 节点浏览器（经隧道 CDP）；
+        #    默认 cloak（CloakBrowser 本地有头/无头）。
         from config import vcc as vcc_cfg
         from core import vcc_pay_session as vps
+        try:
+            from config import antbrowser as _ant_cfg
+            driver = str(getattr(_ant_cfg, "CARD_REBIND_DRIVER", "cloak")).strip().lower()
+        except Exception:  # noqa: BLE001
+            driver = "cloak"
 
         class _S:
             sid = f"rebind-{account_id}"
 
-        browser = vps._try_cloak_browser(vcc_cfg, target_proxy, _S())
-        if browser is None:
-            raise RuntimeError("CloakBrowser 不可用（admin.openai.com 必须真浏览器指纹）")
-        ctx = browser.new_context(viewport={"width": 1280, "height": 900})
-        ctx.add_cookies(cookies)
-        page = ctx.new_page()
-        page.set_default_timeout(int(getattr(_cfg, "CARD_REBIND_PAGE_TIMEOUT", 60) * 1000))
+        if driver == "ant":
+            from core.ant_node_bridge import ant_rebind_page
+
+            _append_log(email, "[换绑] 浏览器=ant：节点实例 + cookie 注入")
+            ant_page_cm = ant_rebind_page(target_proxy, cookies, email=email)
+            page = ant_page_cm.__enter__()
+        else:
+            with _CLOAK_LAUNCH_LOCK:
+                browser = vps._try_cloak_browser(vcc_cfg, target_proxy, _S())
+            if browser is None:
+                raise RuntimeError("CloakBrowser 不可用（admin.openai.com 必须真浏览器指纹）")
+            ctx = browser.new_context(viewport={"width": 1280, "height": 900})
+            ctx.add_cookies(cookies)
+            page = ctx.new_page()
+            page.set_default_timeout(int(getattr(_cfg, "CARD_REBIND_PAGE_TIMEOUT", 60) * 1000))
 
         totp_cb = ((lambda: _account_totp_code(email)) if totp else None)
         sso_into_admin(page, email, password=password, totp_code=totp_cb, target_url=url)
         wait_billing_section(page)
         before = read_payment_methods(page)
         _append_log(email, f"[换绑] 当前卡：{json.dumps(before, ensure_ascii=False)}")
+
+        # 若页面上已全部属于跳过名单（如已是 8361/5762 且为默认卡），直接落库并跳过换绑
+        if (
+            skip_set
+            and before
+            and all(c["last4"] in skip_set for c in before)
+            and any(c["default"] for c in before)
+        ):
+            keep = next((c for c in before if c["default"]), before[0])
+            keep_label = f"VCC-{keep['last4']}"
+            msg = f"当前卡已是 {keep_label}（无其它卡），按规则跳过换绑"
+            db.update_account_card_rebind(account_id, {
+                "ok": True, "status": "success", "card_label": keep_label,
+                "message": msg,
+                "checked_at": datetime.now().isoformat(timespec="seconds")})
+            _append_log(email, f"[换绑] {msg}")
+            return {"ok": True, "status": "success", "skipped": True, "card_label": keep_label}
 
         # 5) 加新卡（幂等：已在列表则跳过）
         if any(c["last4"] == card["last4"] for c in before):
@@ -430,6 +651,11 @@ def _run_card_rebind(*, account_id: int, email: str, card_id: str,
         logger.exception("[换绑] 后台异常: %s", email)
         return result
     finally:
+        if ant_page_cm is not None:
+            try:
+                ant_page_cm.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
         if browser is not None:
             try:
                 browser.close()
@@ -441,10 +667,6 @@ def _run_card_rebind(*, account_id: int, email: str, card_id: str,
                 fh.close()
             except Exception:  # noqa: BLE001
                 pass
-        with _LOCK:
-            _RUNNING.discard(int(account_id))
-            _OUTSTANDING = max(0, _OUTSTANDING - 1)
-            _LOCK.notify_all()
 
 
 def queue_settings() -> dict:
@@ -454,13 +676,16 @@ def queue_settings() -> dict:
             "workers": _WORKERS,
             "queue_limit": _QUEUE_LIMIT,
             "running": len(_RUNNING),
+            "pending": len(_PENDING),
             "outstanding": _OUTSTANDING,
+            "active_proxies": sorted(_ACTIVE_PROXIES),
         }
 
 
 def enqueue_account_card_rebind(
     *, account_id: int, email: str, card_id: str = "",
     trigger: str = "manual", proxy: str | None = None,
+    skip_last4s=None,
 ) -> dict:
     global _OUTSTANDING
     apply_settings()
@@ -476,16 +701,24 @@ def enqueue_account_card_rebind(
         _release_outstanding()
         return {"accepted": False, "busy": True, "error": "该账号正在换绑"}
 
-    _append_log(email, f"[换绑] 已入队 account_id={account_id} card={card_id or '黑名单默认'} trigger={trigger}", clear=True)
-    try:
-        future = _EXECUTOR.submit(
-            _run_card_rebind,
-            account_id=account_id, email=email, card_id=str(card_id or ""),
-            proxy=proxy, trigger=str(trigger or "manual"),
-        )
-        return {"accepted": True, "busy": False, "future": future, "log_path": str(log_path(email))}
-    except Exception as exc:
-        _release_outstanding()
-        db.update_account_card_rebind(
-            account_id, {"ok": False, "status": "failed", "error": f"{type(exc).__name__}: {exc}"})
-        return {"accepted": False, "busy": False, "error": f"{type(exc).__name__}: {exc}"}
+    proxy_key = _proxy_concurrency_key(proxy)
+    _append_log(
+        email,
+        f"[换绑] 已入队 account_id={account_id} card={card_id or '黑名单默认'} trigger={trigger} proxy_key={proxy_key or 'pool'}",
+        clear=True,
+    )
+    fut: Future = Future()
+    job = {
+        "account_id": account_id,
+        "email": email,
+        "card_id": str(card_id or ""),
+        "proxy": proxy,
+        "proxy_key": proxy_key,
+        "trigger": str(trigger or "manual"),
+        "skip_last4s": _normalize_last4_set(skip_last4s),
+        "future": fut,
+    }
+    with _LOCK:
+        _PENDING.append(job)
+        _dispatch_locked()
+    return {"accepted": True, "busy": False, "future": fut, "log_path": str(log_path(email))}

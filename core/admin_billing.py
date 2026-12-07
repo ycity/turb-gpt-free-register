@@ -32,14 +32,21 @@ import time
 
 logger = logging.getLogger(__name__)
 
-# 页面文案的多语言匹配表（账单页语言跟随账号设置，ja/en/zh 都可能出现）。
-T_ADD_NEW = ("新しく追加", "Add new", "Add a payment method", "Add payment method", "添加", "新增")
-T_DEFAULT = ("デフォルト", "Default", "默认")
-T_MAKE_DEFAULT = ("デフォルトに設定", "デフォルトにする", "Make default",
-                  "Set as default", "设为默认", "设为默认付款方式")
-T_REMOVE = ("削除", "Remove", "删除", "移除")
-T_CONFIRM_REMOVE = ("削除", "Remove", "删除", "确认", "Confirm", "确定")
-T_SAVE = ("追加", "保存", "Add", "Save", "添加")
+# 页面文案的多语言匹配表（账单页语言跟随账号设置，ja/en/zh-CN/zh-TW 都可能出现）。
+T_ADD_NEW = (
+    "新しく追加", "Add new", "Add a payment method", "Add payment method",
+    "新增付款方式", "新增支付方式", "添加付款方式", "添加支付方式",
+    "新增卡片", "添加银行卡", "添加", "新增",
+)
+T_DEFAULT = ("デフォルト", "Default", "默认", "預設")
+T_MAKE_DEFAULT = (
+    "デフォルトに設定", "デフォルトにする", "Make default",
+    "Set as default", "设为默认", "设为默认付款方式",
+    "設為預設", "設為預設付款方式", "設為預設方式",
+)
+T_REMOVE = ("削除", "Remove", "删除", "刪除", "移除")
+T_CONFIRM_REMOVE = ("削除", "Remove", "删除", "刪除", "确认", "確認", "Confirm", "确定", "確定")
+T_SAVE = ("追加", "保存", "儲存", "Add", "Save", "添加", "新增")
 T_CANCEL = ("キャンセル", "Cancel", "取消")
 # 支付方式区块标题（判断区块渲染完成）。
 T_PAY_SECTION = ("お支払い方法", "Payment methods", "Payment method", "支付方式", "付款方式")
@@ -99,6 +106,14 @@ def sso_into_admin(page, email: str, *, password: str = "", totp_code=None,
                 page.locator("input[type='password']").first.fill(password)
                 page.locator("button[type='submit']").first.click()
                 logger.info("[换绑] %s SSO：已填密码提交", email)
+            elif "/log-in" in url:
+                email_in = page.locator(
+                    "input[type='email'], input[name='email'], input[name='username']"
+                ).first
+                if email_in.count() > 0 and email_in.is_visible():
+                    email_in.fill(email)
+                    page.locator("button[type='submit']").first.click()
+                    logger.info("[换绑] %s SSO：已填邮箱提交", email)
             elif "mfa" in url.lower():
                 if totp_code is None:
                     raise RuntimeError("SSO 要求 MFA，但账号没有 TOTP")
@@ -117,13 +132,32 @@ def sso_into_admin(page, email: str, *, password: str = "", totp_code=None,
 
 
 def wait_billing_section(page, *, max_rounds: int = 10) -> None:
-    """等账单页支付方式区块渲染（SPA 慢加载）。"""
-    for _ in range(int(max_rounds)):
+    """等账单页支付方式区块渲染（SPA 慢加载），并等卡列表加载稳定。"""
+    found = False
+    reloaded = False
+    for rnd in range(1, int(max_rounds) + 1):
         text = _page_text(page)
-        if any(t in text for t in T_PAY_SECTION):
-            return
+        if any(t in text for t in T_PAY_SECTION) or read_payment_methods(page):
+            found = True
+            break
+        # 偶发从 tenant-picker 跳过来后左侧导航已出、右侧账单内容卡住：过半时刷新一次催渲染
+        if rnd == max(3, int(max_rounds) // 2) and not reloaded and "admin.openai.com" in str(getattr(page, "url", "")):
+            reloaded = True
+            logger.info("[换绑] 账单内容暂未出现，刷新一次页面：%s", str(getattr(page, "url", ""))[:120])
+            try:
+                page.reload(wait_until="commit", timeout=_TIMEOUT_MS)
+            except Exception:  # noqa: BLE001
+                pass
         page.wait_for_timeout(6000)
-    raise RuntimeError("账单页支付方式区块一直没渲染出来")
+    if not found:
+        snippet = _page_text(page).replace("\n", " ")[:240]
+        logger.warning("[换绑] 账单页未渲染 url=%s text=%r", str(getattr(page, "url", ""))[:140], snippet)
+        raise RuntimeError(f"账单页支付方式区块一直没渲染出来（url={str(getattr(page, 'url', ''))[:100]}）")
+    # 标题往往比已绑卡行早 2-5 秒出现；稍等几秒让 read_payment_methods 读到完整已有卡（避免 skip_last4s 漏判）
+    for _ in range(3):
+        if read_payment_methods(page):
+            return
+        page.wait_for_timeout(4000)
 
 
 def read_payment_methods(page) -> list[dict]:
@@ -285,7 +319,7 @@ def open_card_menu(page, last4: str) -> bool:
     （#11 实测大写 P，CSS 子串匹配默认区分大小写会漏）。
     """
     aria_texts = ("お支払い方法のアクション", "payment method actions",
-                  "card actions", "more options")
+                  "card actions", "more options", "付款方式動作", "付款方式操作", "支付方式操作")
     cards = read_payment_methods(page)
     idx = next((i for i, c in enumerate(cards) if c["last4"] == last4), -1)
     for aria in aria_texts:

@@ -87,11 +87,18 @@ def _nudge_card_tab(page: Any) -> bool:
             continue
         for sel in ("#card-tab", "[data-testid='card']"):
             try:
-                el = fr.query_selector(sel)
-                if el:
-                    el.click()
-                    logger.info("[elements] 点了 Card 标签催渲染")
-                    return True
+                if hasattr(fr, "locator"):
+                    loc = fr.locator(sel).first
+                    if loc.count() > 0:
+                        loc.click(timeout=5000)
+                        logger.info("[elements] 点了 Card 标签催渲染")
+                        return True
+                else:
+                    el = fr.query_selector(sel)
+                    if el:
+                        el.click()
+                        logger.info("[elements] 点了 Card 标签催渲染")
+                        return True
             except Exception:  # noqa: BLE001 - 点不到就换下一个
                 continue
     return False
@@ -345,11 +352,20 @@ def _fill_frame_field(frame: Any, selector: str, value: str, *,
 
     所以每次先全选删除，逐字输入后立刻回读；不符就整个重来。
     """
-    el = frame.wait_for_selector(selector, timeout=timeout_ms, state="visible")
+    # 优先使用 Locator：CloakBrowser humanize 在 iframe 里对 ElementHandle.click()
+    # 会因元素与遮罩/占位层共享 bounding box 报错（要求改用 Locator）。
+    if hasattr(frame, "locator"):
+        el = frame.locator(selector).first
+        el.wait_for(state="visible", timeout=timeout_ms)
+    else:
+        el = frame.wait_for_selector(selector, timeout=timeout_ms, state="visible")
     want = _digits(value)
     got = ""
     for i in range(1, int(attempts) + 1):
-        el.click()
+        try:
+            el.click()
+        except Exception:  # noqa: BLE001 - 极少数遮挡场景退回直接 focus
+            el.focus()
         # 全选 + 删除，比 fill("") 可靠：fill 对受控组件可能不触发清空
         try:
             el.press("Control+a")
