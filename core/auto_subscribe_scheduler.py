@@ -867,6 +867,226 @@ def _pending_retry() -> tuple[int, str, int] | None:
         return None
 
 
+# ---- 订阅成功后给导入的账号换绑 2FA ----
+#
+# 买来的席位号（import-seat 导入）卖家同时握着邮箱、密码和 2FA 密钥，付费后
+# 必须把 2FA 换成本地新生成的，否则卖家照样能登进已付费的号。系统自己注册的
+# outlook 号不在此列（密钥本来就是本地生成的）。
+#
+# 导入预热在测出单席位时会换绑一次（core.seat_warmup_service._rotate_2fa），
+# 但手工补跑的号、预热时换绑失败的号会漏掉，所以这里兜底：导入的号一旦付费
+# 生效，隔 AUTO_SUBSCRIBE_ROTATE_2FA_DELAY_MIN 分钟还没换绑过就补换。
+# 2026-12-07 #341/#342/#353 就是手工补跑、没走预热换绑的例子。
+_ROTATE_2FA_KEY = "auto_sub_rotate_2fa"   # 账号 id -> {"n": 已试次数, "last": 时间戳, "error": ...}
+_ROTATE_2FA_BACKOFF_SEC = 15 * 60         # 失败后等 15 分钟 × 已试次数再试
+_LAST_ROTATE: dict = {}
+
+
+def _rotate_2fa_enabled() -> bool:
+    return bool(_cfg("AUTO_SUBSCRIBE_ROTATE_2FA_AFTER_SUB", True))
+
+
+def _rotate_2fa_delay_sec() -> float:
+    try:
+        return max(0.0, float(_cfg("AUTO_SUBSCRIBE_ROTATE_2FA_DELAY_MIN", 10) or 0)) * 60.0
+    except (TypeError, ValueError):
+        return 600.0
+
+
+def _rotate_2fa_max_attempts() -> int:
+    try:
+        return int(_cfg("AUTO_SUBSCRIBE_ROTATE_2FA_MAX_ATTEMPTS", 6) or 0)
+    except (TypeError, ValueError):
+        return 6
+
+
+def _rotate_2fa_skip_ids() -> set[int]:
+    """明确不自动换绑的账号 id（AUTO_SUBSCRIBE_ROTATE_2FA_SKIP_IDS，逗号分隔）。
+
+    给"知道该换、但想挑时间手工换"的号留的口子；名单清掉后下一拍就会接着换。
+    """
+    out: set[int] = set()
+    for part in str(_cfg("AUTO_SUBSCRIBE_ROTATE_2FA_SKIP_IDS", "") or "").replace("，", ",").split(","):
+        part = part.strip()
+        if part.isdigit():
+            out.add(int(part))
+    return out
+
+
+def _is_imported_seat(acc: dict) -> bool:
+    """import-seat 导入的号（extra_json 里 imported_seat 为真）。"""
+    extra = acc.get("extra_json") if isinstance(acc, dict) else None
+    if isinstance(extra, str):
+        try:
+            extra = json.loads(extra or "{}")
+        except ValueError:
+            extra = {}
+    return bool(isinstance(extra, dict) and extra.get("imported_seat"))
+
+
+def _paid_seconds_ago(acc: dict, now: float) -> float | None:
+    """paid_at 距今多少秒；库里存的是不带时区的 UTC，解析不了返回 None。"""
+    raw = str(acc.get("paid_at") or "").strip()
+    if not raw:
+        return None
+    try:
+        stamp = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+    return now - stamp.timestamp()
+
+
+def _rotated_by_us(acc: dict) -> bool:
+    """换绑过：成功且 trigger 是 rotate:*（注册时首次设置 2FA 的 registration_auto 不算）。"""
+    return (bool(acc.get("totp_setup_ok"))
+            and str(acc.get("totp_setup_status") or "") == "success"
+            and str(acc.get("totp_setup_trigger") or "").startswith("rotate"))
+
+
+def rotate_2fa_due(now: float | None = None) -> list[dict]:
+    """已付费、还没换绑 2FA、过了等待期的导入号，按付费时间先后。"""
+    from core import db
+
+    now = time.time() if now is None else now
+    delay = _rotate_2fa_delay_sec()
+    skip = _rotate_2fa_skip_ids()
+    out: list[dict] = []
+    try:
+        raw = db.list_accounts(limit=5000, archived="0")
+        rows = raw.get("items") if isinstance(raw, dict) else (raw or [])
+    except Exception:  # noqa: BLE001
+        logger.exception("[自动订阅] 读取账号失败（订阅后换绑 2FA）")
+        return out
+    for r in rows:
+        if not _is_imported_seat(r) or _rotated_by_us(r):
+            continue
+        if int(r.get("id") or 0) in skip:
+            continue
+        age = _paid_seconds_ago(r, now)
+        if age is None or age < delay:
+            continue
+        out.append(r)
+    out.sort(key=lambda r: str(r.get("paid_at") or ""))
+    return out
+
+
+def _rotate_2fa_state() -> dict:
+    try:
+        state = _meta_json(_ROTATE_2FA_KEY, {})
+    except Exception:  # noqa: BLE001
+        state = {}
+    return state if isinstance(state, dict) else {}
+
+
+def rotate_imported_2fa_once(now: float | None = None) -> dict:
+    """给"已付费但还没换绑 2FA"的导入号补换绑，一次最多一个。
+
+    调度线程每拍经 start_rotate_2fa_tick() 在独立线程里触发（登录 + enroll +
+    激活通常几十秒，出口被拦时挨个换出口会更久），不占调度线程。
+    """
+    now = time.time() if now is None else now
+    if not _rotate_2fa_enabled():
+        return _note_rotate_2fa({"ok": True, "account_id": None, "reason": "订阅后换绑 2FA 未启用"})
+
+    from core import totp_rotate_service
+
+    state = _rotate_2fa_state()
+    limit = _rotate_2fa_max_attempts()
+    picked = None
+    for acc in rotate_2fa_due(now):
+        aid = int(acc.get("id") or 0)
+        if aid <= 0:
+            continue
+        # 别人的活儿在进行中就让路：换绑按钮、首次设置 2FA 的队列
+        if totp_rotate_service.is_running(aid):
+            continue
+        if str(acc.get("totp_setup_status") or "") in {"queued", "running"}:
+            continue
+        rec = state.get(str(aid)) or {}
+        n = int(rec.get("n") or 0) if isinstance(rec, dict) else 0
+        if n >= limit:
+            continue                # 试够了，等人工；status() 的 rotate_2fa 里看得到
+        if n and now - float(rec.get("last") or 0) < _ROTATE_2FA_BACKOFF_SEC * n:
+            continue
+        picked = (aid, n + 1)
+        break
+
+    if picked is None:
+        return _note_rotate_2fa({"ok": True, "account_id": None})
+
+    aid, attempt = picked
+    res = totp_rotate_service.rotate_totp_secret(aid, trigger="seat_sub")
+    err = "" if res.get("ok") else str(res.get("error") or "")[:200]
+    if res.get("ok"):
+        state.pop(str(aid), None)
+        logger.info("[自动订阅] 导入号 #%s 已付费，自动换绑 2FA 完成（旧密钥已备份到 cache/totp_backups）", aid)
+    else:
+        state[str(aid)] = {"n": attempt, "last": now, "error": err}
+        left = _rotate_2fa_max_attempts() - attempt
+        logger.warning("[自动订阅] 导入号 #%s 订阅后换绑 2FA 失败（第 %d 次）：%s%s",
+                       aid, attempt, err, "" if left > 0 else "；已达上限，等人工处理")
+    try:
+        from core import db
+        db.set_meta(_ROTATE_2FA_KEY, json.dumps(state, ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        logger.exception("[自动订阅] 写入换绑 2FA 重试状态失败")
+    return _note_rotate_2fa({"ok": bool(res.get("ok")), "account_id": aid,
+                             "attempt": attempt, "error": err})
+
+
+def _note_rotate_2fa(res: dict) -> dict:
+    global _LAST_ROTATE
+    res["at"] = _now_sgt().isoformat(timespec="seconds")
+    with _LOCK:
+        _LAST_ROTATE = res
+    return res
+
+
+_ROTATE_THREAD: threading.Thread | None = None
+
+
+def start_rotate_2fa_tick() -> None:
+    """调度线程每拍调用：起一个线程做订阅后的 2FA 换绑检查；上一拍还没结束就不重起。"""
+    global _ROTATE_THREAD
+    if not _rotate_2fa_enabled():
+        return
+    with _LOCK:
+        t = _ROTATE_THREAD
+        if t is not None and t.is_alive():
+            return
+        _ROTATE_THREAD = threading.Thread(target=_rotate_2fa_worker,
+                                          name="auto-sub-rotate-2fa", daemon=True)
+        _ROTATE_THREAD.start()
+
+
+def _rotate_2fa_worker() -> None:
+    try:
+        rotate_imported_2fa_once()
+    except Exception:  # noqa: BLE001 - 兜底任务不能拖垮调度线程
+        logger.exception("[自动订阅] 订阅后换绑 2FA 检查异常")
+
+
+def _rotate_2fa_status() -> dict:
+    """给 status() 用：待换绑的导入号、失败退避情况、最近一次结果。"""
+    with _LOCK:
+        last = dict(_LAST_ROTATE)
+    out: dict = {"enabled": _rotate_2fa_enabled(),
+                 "delay_min": round(_rotate_2fa_delay_sec() / 60.0, 1),
+                 "max_attempts": _rotate_2fa_max_attempts(),
+                 "skip_ids": sorted(_rotate_2fa_skip_ids()),
+                 "running": _ROTATE_THREAD is not None and _ROTATE_THREAD.is_alive(),
+                 "pending": [], "backoff": {}, "last": last}
+    try:
+        out["backoff"] = {k: int(v.get("n") or 0) for k, v in _rotate_2fa_state().items()
+                          if isinstance(v, dict)}
+        out["pending"] = [int(a.get("id") or 0) for a in rotate_2fa_due()]
+    except Exception:  # noqa: BLE001 - 状态展示失败不挡住整个 status
+        logger.debug("[自动订阅] 读取订阅后换绑 2FA 状态失败", exc_info=True)
+    return out
+
+
 def _low_balance_threshold() -> float:
     """卡内充足余额门槛（USD）；<= 0 表示关闭低余额优先选卡策略。"""
     try:
@@ -1484,6 +1704,7 @@ def status() -> dict:
         "offer_rejected_accounts": offer_rejections(),
         "retry": ({"account_id": pending[0], "card_tail": pending[1],
                    "attempts": pending[2]} if pending else None),
+        "rotate_2fa": _rotate_2fa_status(),
         "low_balance_threshold_usd": _low_balance_threshold(),
         "running": _THREAD is not None and _THREAD.is_alive(),
         "last_action": last,
@@ -1506,6 +1727,11 @@ def _loop() -> None:
         with _LOCK:
             global _LAST
             _LAST = res
+        # 订阅后的 2FA 换绑另起线程、排在整点判断之后：不推迟订阅，上一拍还没换完就不重起
+        try:
+            start_rotate_2fa_tick()
+        except Exception:  # noqa: BLE001 - 兜底任务不能拖垮调度线程
+            logger.exception("[自动订阅] 订阅后换绑 2FA 检查异常")
 
 
 def start() -> None:

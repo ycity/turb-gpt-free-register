@@ -97,6 +97,25 @@ AUTO_SUBSCRIBE_CARD_BLOCK_DAYS = 30.0
 # 每个落区出口多花约 1～10 秒。设为 False 关闭。
 AUTO_SUBSCRIBE_VERIFY_STRIPE = True
 
+# 导入的席位号订阅成功后自动换绑 2FA：把卖家的密钥换成本地新生成的。
+#
+# 2026-12-07 用户定的规矩：买来的 gmail 席位号付费后必须换绑（卖家同时握着
+# 邮箱、密码和 2FA，不换照样能登进已付费的号）；系统自己注册的 outlook 号不用。
+# 导入预热在测出单席位时会换绑一次，这里是兜底——手工补跑的号、预热时换绑
+# 失败的号，付费生效后补换。判定看账号是不是 import-seat 导入的，不看邮箱后缀。
+# 设为 False 关闭。
+AUTO_SUBSCRIBE_ROTATE_2FA_AFTER_SUB = True
+
+# 付费后等这么多分钟再换绑，给支付会话的套餐确认（约 3.5 分钟）留出时间。
+AUTO_SUBSCRIBE_ROTATE_2FA_DELAY_MIN = 10
+
+# 同一个号最多试这么多次，失败后按 15 分钟 × 已试次数退避；超过后停下等人工。
+AUTO_SUBSCRIBE_ROTATE_2FA_MAX_ATTEMPTS = 6
+
+# 明确不自动换绑的账号 id，逗号分隔。给"知道该换、但想挑时间手工换"的号留口子；
+# 名单清掉后下一拍就会接着换。
+AUTO_SUBSCRIBE_ROTATE_2FA_SKIP_IDS = ""
+
 # 同步等支付结果的上限（秒）。各等待环节自身都有超时（会话级 900s），
 # 这里只是兜底：超过就按"已发起、结果未知"返回，不无限阻塞调度线程。
 AUTO_SUBSCRIBE_PAY_WAIT_SEC = 1800.0
@@ -115,5 +134,9 @@ apply_env_overrides(globals(), {
     'AUTO_SUBSCRIBE_RISK_BLOCK_LIMIT': 'int',
     'AUTO_SUBSCRIBE_CARD_BLOCK_DAYS': 'float',
     'AUTO_SUBSCRIBE_VERIFY_STRIPE': 'bool',
+    'AUTO_SUBSCRIBE_ROTATE_2FA_AFTER_SUB': 'bool',
+    'AUTO_SUBSCRIBE_ROTATE_2FA_DELAY_MIN': 'float',
+    'AUTO_SUBSCRIBE_ROTATE_2FA_MAX_ATTEMPTS': 'int',
+    'AUTO_SUBSCRIBE_ROTATE_2FA_SKIP_IDS': 'str',
     'AUTO_SUBSCRIBE_PAY_WAIT_SEC': 'float',
 })

@@ -41,6 +41,12 @@ def is_running(account_id: int) -> bool:
         return int(account_id) in _running
 
 
+def running_accounts() -> set[int]:
+    """正在换密钥的账号 id（/api/busy 用：重启前要等它做完）。"""
+    with _lock:
+        return set(_running)
+
+
 def _backup_old_secret(account_id: int, email: str, secret: str) -> Path:
     """换密钥前先把旧密钥落盘；激活失败时这是唯一的回滚线索。"""
     path = Path("/app/cache/totp_backups")

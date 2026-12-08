@@ -4912,6 +4912,16 @@ def create_app(auth_code: str | None = None) -> Flask:
             detail["totp_setups"] = "查询失败"
 
         try:
+            # 导入号订阅后的 2FA 换绑跑在调度器起的独立线程里，重启会把它从
+            # 中间掐断——旧密钥已作废、新密钥还没落库的话，这个号的 2FA 就丢了。
+            from core import totp_rotate_service
+            n = len(totp_rotate_service.running_accounts())
+            detail["totp_rotations"] = n
+            busy = busy or n > 0
+        except Exception:
+            detail["totp_rotations"] = "查询失败"
+
+        try:
             from core.vcc_pay_session import list_active
             # list_active 返回单个会话或 None，不是列表
             n = 1 if list_active() else 0
