@@ -127,6 +127,26 @@ class TargetCardTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 svc.resolve_target_card("")
 
+    def test_target_card_beyond_first_page(self):
+        """指定卡落在第 2 页也要找得到（2026-12-11 账户 53 张卡，5290 是最早的一张）。"""
+        from core import card_rebind_service as svc
+        from core.vcc_client import VccClient
+        client = VccClient("k", "s")
+        pages = {
+            1: {"list": [{"cardId": "c%d" % i, "last4": "%04d" % i, "cardStatus": "ACTIVE"}
+                         for i in range(50)], "total": 53},
+            2: {"list": [{"cardId": "x1", "last4": "9636", "cardStatus": "ACTIVE"},
+                         {"cardId": "x2", "last4": "5762", "cardStatus": "CANCELLED"},
+                         {"cardId": "a463", "last4": "5290", "cardStatus": "ACTIVE"}], "total": 53},
+        }
+        client.post = lambda path, payload=None: dict(pages[(payload or {})["pageNum"]])
+        client.card_secrets = lambda card_id: {
+            "number": "5111111111115290", "exp_month": "12", "exp_year": "2030", "cvc": "123"}
+        with patch("core.vcc_client.build_client_from_config", return_value=client):
+            card = svc.resolve_target_card("a463")
+        self.assertEqual((card["card_id"], card["label"], card["last4"], card["exp_year"]),
+                         ("a463", "VCC-5290", "5290", "30"))
+
 
 class AdminBillingPageTest(unittest.TestCase):
     def test_billing_url(self):

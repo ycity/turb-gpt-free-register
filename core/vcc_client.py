@@ -205,10 +205,30 @@ class VccClient:
             f"存在 {len(ids)} 个可用持卡人且无 merchantDefault，请用 VCC_HOLDER_ID 指定：{ids}")
 
     def list_cards(self, *, page_size: int = 50, card_id: str = "") -> list[dict]:
-        payload: dict[str, Any] = {"pageNum": 1, "pageSize": page_size}
-        if card_id:
-            payload["cardId"] = card_id
-        return self._rows(self.post("/openapi/v1/cards/query", payload))
+        """卡列表，自动翻页取完。
+
+        2026-12-11 实测：账户攒到 53 张卡后，默认的第 1 页（50 条）不再包含最早的
+        那几张——换绑指定卡报「VCC 里找不到卡」，选卡也看不见页外的活跃卡。
+        响应带 total，这里取到 total 或不满一页为止。
+        """
+        out: list[dict] = []
+        page = 1
+        while True:
+            payload: dict[str, Any] = {"pageNum": page, "pageSize": page_size}
+            if card_id:
+                payload["cardId"] = card_id
+            data = self.post("/openapi/v1/cards/query", payload)
+            rows = self._rows(data)
+            out.extend(rows)
+            try:
+                total = int(data.get("total") or 0)
+            except (TypeError, ValueError, AttributeError):
+                total = 0
+            # 不满一页就是最后一页；接口不认 pageSize 时第一页就已取满 total
+            if not rows or len(rows) < int(page_size) or (total and len(out) >= total):
+                break
+            page += 1
+        return out
 
     def card_balance(self, card_id: str) -> dict:
         data = self.post("/openapi/v1/cards/balances/query", {"cardIds": [card_id]})
