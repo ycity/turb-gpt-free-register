@@ -1084,7 +1084,8 @@ def run_password_backfill_hybrid(email: str, *, proxy: str | None,
     由人工确认代理可用后再试。
     """
     from core.password_reset import (
-        trigger_add_password_reauth, validate_email_otp, submit_new_password,
+        trigger_add_password_reauth, validate_email_otp,
+        complete_reauth_mfa_if_needed, submit_new_password,
     )
 
     proxy = str(proxy or "").strip() or None
@@ -1107,7 +1108,8 @@ def run_password_backfill_hybrid(email: str, *, proxy: str | None,
     code = str(otp_waiter(after_ts) or "").strip()
     if not code:
         raise RuntimeError("未取到 reauth 验证码")
-    validate_email_otp(session, code)
+    vr = validate_email_otp(session, code)
+    complete_reauth_mfa_if_needed(session, email, vr)
     add_result = submit_new_password(session, email, new_password)
     return session, {"password": new_password, "add": add_result}
 
