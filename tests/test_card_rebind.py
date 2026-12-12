@@ -6,6 +6,7 @@ hCaptcha Enterprise 自动打码）→ 设默认 → 删旧卡；默认目标卡
 AUTO_SUBSCRIBE_CARD_BLACKLIST 黑名单牺牲卡。
 """
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -340,6 +341,166 @@ class ProxyReplacementTest(unittest.TestCase):
              patch.object(pp, "_current_lines", return_value=lines):
             got = svc._target_proxy("http://u:p@203.0.113.20:48901")
         self.assertEqual(got, "http://u:p@203.0.113.20:6611")
+
+
+class _FakeButton:
+    def __init__(self, text, *, visible=True, type_="button", aria="", payment=False):
+        self.text, self.visible, self.type, self.aria = text, visible, type_, aria
+        self.payment, self.marked = payment, False
+
+    def is_visible(self):
+        return self.visible
+
+    def scroll_into_view_if_needed(self):
+        pass
+
+
+class _FakeLocator:
+    def __init__(self, buttons):
+        self.buttons = list(buttons)
+
+    @property
+    def first(self):
+        return self.buttons[0]
+
+    def count(self):
+        return len(self.buttons)
+
+    def nth(self, i):
+        return self.buttons[i]
+
+
+class _FakeBillingPage:
+    """账单页的最小模型：一批页面按钮 + 可选弹窗，认得 admin_billing 用到的几种选择器。"""
+
+    class _Keyboard:
+        @staticmethod
+        def press(key):
+            pass
+
+    keyboard = _Keyboard()
+
+    def __init__(self, buttons, dialog=()):
+        self.buttons = list(buttons)
+        self.dialog = list(dialog)
+        self.clicks = []        # 点过的按钮对象
+        self.mark_result = ""   # 模拟 _JS_MARK_ADD_PAYMENT_BUTTON 的返回值
+
+    def evaluate(self, js, arg=None):
+        if "addTexts" in js:
+            for b in self.buttons + self.dialog:
+                b.marked = False
+            hit = next((b for b in self.buttons if b.payment), None) if self.mark_result else None
+            if hit is not None:
+                hit.marked = True
+            return self.mark_result
+        return []
+
+    def locator(self, selector):
+        if selector == "[data-turb-add-pm]":
+            return self._locator([b for b in self.buttons + self.dialog if b.marked])
+        for scope in ("[role='dialog'] button", "[role='alertdialog'] button", "dialog[open] button"):
+            if selector.startswith(scope):
+                return self._filter(self.dialog, selector[len(scope):])
+        rest = selector[len("button"):] if selector.startswith("button") else selector
+        return self._filter(self.buttons, rest)
+
+    def _filter(self, pool, rest):
+        aria = re.match(r"\[aria-label\*='(.+?)' i\]", rest)
+        if aria:
+            pool = [b for b in pool if aria.group(1).lower() in b.aria.lower()]
+        text = re.search(r":has-text\('(.+?)'\)", rest)
+        if text:
+            pool = [b for b in pool if text.group(1) in b.text]
+        if "[type='submit']" in rest:
+            pool = [b for b in pool if b.type == "submit"]
+        return self._locator(pool)
+
+    def _locator(self, pool):
+        for b in pool:
+            b.click = (lambda timeout=None, _b=b: self.clicks.append(_b))
+        return _FakeLocator(pool)
+
+    def wait_for_timeout(self, ms):
+        pass
+
+    def wait_for_selector(self, selector, timeout=None):
+        return None
+
+
+class BillingButtonScopeTest(unittest.TestCase):
+    """2026-12-11 #84 繁中页：付款方式的添加按钮只写「新增」，和「新增 Premium 席位」、
+    用量上限的「新增」撞文案；按文案取第一个会点到横幅按钮，直接跳去成员页。"""
+
+    @staticmethod
+    def _zh_tw_page(dialog=()):
+        return _FakeBillingPage([
+            _FakeButton("新增 Premium 席位"),   # 顶部横幅
+            _FakeButton("新增"),                 # 用量上限 ×2
+            _FakeButton("新增"),
+            _FakeButton("新增", payment=True),   # 付款方式区块
+        ], dialog)
+
+    def test_add_button_clicks_the_one_in_payment_section(self):
+        from core import admin_billing as ab
+        page = self._zh_tw_page()
+        page.mark_result = "新增"
+        self.assertTrue(ab._click_add_payment_button(page))
+        self.assertEqual([b.payment for b in page.clicks], [True])
+
+    def test_add_button_fallback_refuses_ambiguous_text(self):
+        """选不出区块按钮时（evaluate 没返回），撞文案的按钮一个都不点。"""
+        from core import admin_billing as ab
+        page = self._zh_tw_page()
+        self.assertFalse(ab._click_add_payment_button(page))
+        self.assertEqual(page.clicks, [])
+
+    def test_add_button_fallback_clicks_unique_text(self):
+        from core import admin_billing as ab
+        page = _FakeBillingPage([_FakeButton("Manage seats"), _FakeButton("Add new")])
+        self.assertTrue(ab._click_add_payment_button(page))
+        self.assertEqual([b.text for b in page.clicks], ["Add new"])
+
+    def test_submit_stays_inside_dialog(self):
+        from core import admin_billing as ab
+        page = self._zh_tw_page([_FakeButton("關閉"), _FakeButton("繼續", type_="submit")])
+        ab.click_add_submit(page)
+        self.assertEqual([b.text for b in page.clicks], ["繼續"])
+
+    def test_submit_without_known_text_uses_dialog_submit(self):
+        from core import admin_billing as ab
+        page = _FakeBillingPage([_FakeButton("Add new")], [
+            _FakeButton("Close"), _FakeButton("Whatever", type_="submit")])
+        ab.click_add_submit(page)
+        self.assertEqual([b.text for b in page.clicks], ["Whatever"])
+
+    def test_submit_missing_reports_dialog_buttons(self):
+        from core import admin_billing as ab
+        with self.assertRaisesRegex(RuntimeError, "没找到加卡提交按钮"):
+            ab.click_add_submit(_FakeBillingPage([]))
+
+    def test_remove_confirm_only_looks_inside_dialog(self):
+        """删除确认键只在弹窗里找：页面上别处的「移除」不碰，没有弹窗就什么都不点。"""
+        from core import admin_billing as ab
+        with patch.object(ab, "open_card_menu", return_value=True), \
+             patch.object(ab, "menu_action", return_value=True):
+            page = _FakeBillingPage([_FakeButton("移除")])       # 假设页面上另有「移除」
+            ab.remove_card(page, "1771", email="t@b.test")
+            self.assertEqual(page.clicks, [])
+
+            confirm = _FakeButton("移除")
+            page = _FakeBillingPage([_FakeButton("移除")], [_FakeButton("取消"), confirm])
+            ab.remove_card(page, "1771", email="t@b.test")
+            self.assertEqual(page.clicks, [confirm])
+
+    def test_card_menu_aria_covers_zh_tw(self):
+        from core import admin_billing as ab
+        actions = _FakeButton("", aria="付款方式相關動作")
+        page = _FakeBillingPage([actions])
+        with patch.object(ab, "read_payment_methods",
+                          return_value=[{"brand": "萬事達卡", "last4": "1771", "default": True}]):
+            self.assertTrue(ab.open_card_menu(page, "1771"))
+        self.assertEqual(page.clicks, [actions])
 
 
 if __name__ == "__main__":

@@ -10,8 +10,9 @@
     admin.openai.com/...               → 完成
 
   账单页 /workspace/{ws}/billing?workspace=...：
-    支付方式区块按钮「新しく追加」(ja)/「Add new」(en)/「添加」(zh)
-    加卡表单 = 单席位结账页同款 Stripe Elements iframe：
+    支付方式区块按钮「新しく追加」(ja)/「Add new」(en)/「新增」(zh-TW)
+    加卡弹窗 = [role=dialog]（繁中主按钮「繼續」，表单没填完时禁用），
+    里面的加卡表单 = 单席位结账页同款 Stripe Elements iframe：
       #payment-numberInput / #payment-expiryInput / #payment-cvcInput
       #billingAddress-nameInput / -countryInput / -postalCodeInput /
       -administrativeAreaInput / -localityInput / -addressLine1Input /
@@ -22,7 +23,12 @@
     交互挑战，用 2Captcha 解。
     每张卡一行（品牌 + •••• 尾号 + 默认徽标），行旁的操作菜单按钮
     aria-label 含「お支払い方法のアクション」(ja)/"payment method
-    actions"(en)，菜单里有 设为默认/删除。
+    actions"(en)/「付款方式相關動作」(zh-TW)，非默认卡的菜单里有
+    设为默认/移除（默认卡只有「編輯」）。
+
+2026-12-11 #84 繁中页实测的坑：页面文案会撞车，按文案全局取第一个会点错——
+「新增」同时是添加支付方式和「新增 Premium 席位」（点了跳去成员页）的文案。
+所以添加按钮按「与支付方式标题同容器」挑，提交/确认按钮只在弹窗里找。
 """
 from __future__ import annotations
 
@@ -45,8 +51,8 @@ T_MAKE_DEFAULT = (
     "設為預設", "設為預設付款方式", "設為預設方式",
 )
 T_REMOVE = ("削除", "Remove", "删除", "刪除", "移除")
-T_CONFIRM_REMOVE = ("削除", "Remove", "删除", "刪除", "确认", "確認", "Confirm", "确定", "確定")
-T_SAVE = ("追加", "保存", "儲存", "Add", "Save", "添加", "新增")
+T_CONFIRM_REMOVE = ("削除", "Remove", "删除", "刪除", "移除", "确认", "確認", "Confirm", "确定", "確定")
+T_SAVE = ("追加", "保存", "儲存", "繼續", "继续", "Continue", "Add", "Save", "添加", "新增")
 T_CANCEL = ("キャンセル", "Cancel", "取消")
 # 支付方式区块标题（判断区块渲染完成）。
 T_PAY_SECTION = ("お支払い方法", "Payment methods", "Payment method", "支付方式", "付款方式")
@@ -66,21 +72,131 @@ def _page_text(page) -> str:
         return ""
 
 
-def _click_by_texts(page, texts, *, timeout_ms: int = 8000) -> bool:
-    """按多语言文案点击第一个可见且可点的按钮/元素。"""
+def _click_unique(page, scope, texts, *, timeout_ms: int = 8000) -> bool:
+    """在 scope 范围内（如 "button" 或 "[role='dialog'] button"）按文案点按钮。
+
+    同一条文案只对应一个可见按钮才点：取第一个会点错（见 _click_add_payment_button）。
+    """
     for text in texts:
+        hits = _visible_matches(page.locator(f"{scope}:has-text('{text}')"))
+        if len(hits) != 1:
+            continue
         try:
-            el = page.locator(f"button:has-text('{text}')").first
-            if el.count() == 0:
-                continue
-            if not el.is_visible():
-                continue
+            hits[0].scroll_into_view_if_needed()
+            hits[0].click(timeout=timeout_ms)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[换绑] %s 里点「%s」失败：%s", scope, text, str(exc)[:160])
+    return False
+
+
+def _visible_matches(loc) -> list:
+    """定位器命中的元素里取可见的那些。"""
+    out = []
+    try:
+        count = min(int(loc.count()), 50)
+    except Exception:  # noqa: BLE001
+        return out
+    for i in range(count):
+        try:
+            el = loc.nth(i)
+            if el.is_visible():
+                out.append(el)
+        except Exception:  # noqa: BLE001 - 元素正在销毁
+            continue
+    return out
+
+
+# 「添加支付方式」按钮的定位标记：先在页面里选出按钮、打上标记，再按标记点。
+# 不按序号点是因为账单页会持续延迟渲染（算完序号到点下去之间上方还会冒出新按钮）。
+_ADD_PM_MARK = "data-turb-add-pm"
+
+# 在命中添加文案的可见按钮里，挑「与支付方式标题同处一个最小容器」的那个并打上
+# 标记，返回它的文案；挑不出返回 ""。
+_JS_MARK_ADD_PAYMENT_BUTTON = r"""([addTexts, sectionTitles, mark]) => {
+  const vis = (el) => {
+    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none";
+  };
+  const clean = (t) => (t || "").replace(/\s+/g, " ").trim();
+  document.querySelectorAll("[" + mark + "]").forEach((e) => e.removeAttribute(mark));
+  let best = null, bestLen = 0;
+  for (const b of document.querySelectorAll("button")) {
+    const text = clean(b.innerText);
+    if (!vis(b) || !addTexts.some((t) => text.includes(t))) continue;
+    let len = 0;
+    for (let el = b.parentElement; el && el !== document.body; el = el.parentElement) {
+      const own = clean(el.innerText);
+      if (!sectionTitles.some((t) => own.includes(t))) continue;
+      len = own.length;
+      break;
+    }
+    if (len && (best === null || len < bestLen)) { best = b; bestLen = len; }
+  }
+  if (!best) return "";
+  best.setAttribute(mark, "1");
+  return clean(best.innerText);
+}"""
+
+
+def _click_add_payment_button(page, *, timeout_ms: int = 8000) -> bool:
+    """点支付方式区块里的「添加支付方式」按钮。
+
+    不能按文案全局取第一个（2026-12-11 #84 繁中页实测）：这个按钮只写「新增」，
+    同页「新增 Premium 席位」和用量上限的两个「新增」都命中同一条兜底文案，
+    第一个是横幅按钮，点下去直接跳去成员页。挑法见 _JS_MARK_ADD_PAYMENT_BUTTON。
+    """
+    marked = ""
+    try:
+        marked = page.evaluate(_JS_MARK_ADD_PAYMENT_BUTTON,
+                               [list(T_ADD_NEW), list(T_PAY_SECTION), _ADD_PM_MARK]) or ""
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[换绑] 定位添加支付方式按钮失败：%s", str(exc)[:160])
+    if marked:
+        try:
+            el = page.locator(f"[{_ADD_PM_MARK}]").first
             el.scroll_into_view_if_needed()
             el.click(timeout=timeout_ms)
             return True
-        except Exception:  # noqa: BLE001
-            continue
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[换绑] 点添加支付方式按钮（%s）失败：%s", marked, str(exc)[:160])
+    # 兜底：同一条文案只对应一个可见按钮才点，宁可报没找到也不点错。
+    return _click_unique(page, "button", T_ADD_NEW, timeout_ms=timeout_ms)
+
+
+# 弹窗内按钮的查找范围（加卡、删除确认都是 role=dialog）。
+_DIALOG_BUTTON = ("[role='dialog'] button", "[role='alertdialog'] button", "dialog[open] button")
+_JS_DIALOG_BUTTONS = (
+    "() => Array.from(document.querySelectorAll("
+    "'[role=dialog] button, [role=alertdialog] button, dialog[open] button'))"
+    ".map(b => ((b.innerText || b.getAttribute('aria-label') || '').trim()"
+    " + '[' + (b.type || '') + ']' + (b.disabled ? '(disabled)' : '')))"
+)
+
+
+def _click_in_dialog(page, texts, *, timeout_ms: int = 8000) -> bool:
+    """在弹窗里按文案点按钮；弹窗背后页面上的同名按钮不碰，没有弹窗就什么都不点。"""
+    for scope in _DIALOG_BUTTON:
+        if _click_unique(page, scope, texts, timeout_ms=timeout_ms):
+            return True
     return False
+
+
+def _dialog_buttons(page) -> list:
+    try:
+        return list(page.evaluate(_JS_DIALOG_BUTTONS) or [])
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _menu_items(page) -> list:
+    """当前打开的菜单项文案（未命中时打进日志，便于补文案）。"""
+    try:
+        return list(page.evaluate(
+            "() => Array.from(document.querySelectorAll('[role=menuitem]'))"
+            ".map(e => (e.innerText || '').trim()).filter(Boolean)") or [])
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def sso_into_admin(page, email: str, *, password: str = "", totp_code=None,
@@ -199,8 +315,8 @@ def open_add_card_form(page) -> None:
     from core.elements_checkout import find_elements_frame
     last_err = ""
     for attempt in range(1, 4):
-        if not _click_by_texts(page, T_ADD_NEW):
-            last_err = "没找到「添加支付方式」按钮（页面语言可能未覆盖）"
+        if not _click_add_payment_button(page):
+            last_err = "没找到支付方式区块的「添加支付方式」按钮（页面语言可能未覆盖）"
         else:
             try:
                 find_elements_frame(page, timeout_ms=_TIMEOUT_MS)
@@ -277,13 +393,29 @@ def has_hcaptcha_challenge(page) -> bool:
 
 
 def click_add_submit(page) -> None:
-    """点加卡表单的提交/保存按钮。"""
-    if _click_by_texts(page, T_SAVE):
+    """点加卡表单的提交按钮：只在加卡弹窗里找，最后才退回页面级兜底。
+
+    繁中弹窗的主按钮是「繼續」（表单没填完时禁用，2026-12-11 #84 实测）；
+    弹窗背后页面上的「新增 Premium 席位」等按钮和 T_SAVE 撞文案，不能全局取第一个。
+    """
+    if _click_in_dialog(page, T_SAVE):
+        return
+    for scope in _DIALOG_BUTTON:
+        hits = _visible_matches(page.locator(f"{scope}[type='submit']"))
+        if len(hits) != 1:
+            continue
+        try:
+            hits[0].click(timeout=8000)
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[换绑] 点弹窗内的提交按钮失败：%s", str(exc)[:160])
+    if _click_unique(page, "button", T_SAVE):
         return
     try:
         page.locator("button[type='submit']:visible").first.click(timeout=8000)
     except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"没找到加卡提交按钮：{exc}") from exc
+        raise RuntimeError(
+            f"没找到加卡提交按钮：{exc}；弹窗按钮={_dialog_buttons(page)}") from exc
 
 
 def _inject_captcha_token(page, token: str) -> None:
@@ -319,7 +451,8 @@ def open_card_menu(page, last4: str) -> bool:
     （#11 实测大写 P，CSS 子串匹配默认区分大小写会漏）。
     """
     aria_texts = ("お支払い方法のアクション", "payment method actions",
-                  "card actions", "more options", "付款方式動作", "付款方式操作", "支付方式操作")
+                  "card actions", "more options", "付款方式動作", "付款方式操作", "支付方式操作",
+                  "付款方式相關動作")
     cards = read_payment_methods(page)
     idx = next((i for i, c in enumerate(cards) if c["last4"] == last4), -1)
     for aria in aria_texts:
@@ -414,20 +547,16 @@ def remove_card(page, last4: str, *, email: str) -> None:
             logger.warning("[换绑] %s 第 %s 次开菜单失败：%s", email, attempt, last_err)
             continue
         if menu_action(page, T_REMOVE):
-            page.wait_for_timeout(2000)
-            # 删除默认卡/有订阅的卡时可能出现确认弹窗。
-            if _click_by_texts(page, T_CONFIRM_REMOVE[:4]):
-                logger.info("[换绑] %s 已确认删除确认弹窗（%s）", email, last4)
+            # 删除时可能弹确认框：确认键只在弹窗里找（繁中是「移除」），最多等 6 秒。
+            for _ in range(6):
+                if _click_in_dialog(page, T_CONFIRM_REMOVE):
+                    logger.info("[换绑] %s 已确认删除确认弹窗（%s）", email, last4)
+                    break
+                page.wait_for_timeout(1000)
             page.wait_for_timeout(4000)
             return
         # 诊断：把当前菜单项 dump 出来便于定位文案差异
-        try:
-            items = page.evaluate(
-                "() => Array.from(document.querySelectorAll('[role=menuitem]'))"
-                ".map(e => (e.innerText || '').trim()).filter(Boolean)")
-        except Exception:  # noqa: BLE001
-            items = []
-        last_err = f"菜单项里没有「删除」（实际菜单项={items}）"
+        last_err = f"菜单项里没有「删除」（实际菜单项={_menu_items(page)}）"
         logger.warning("[换绑] %s 第 %s 次未命中删除项：%s", email, attempt, last_err)
         try:
             page.screenshot(path=f"/tmp/rebind_menu_miss_{attempt}.png")
@@ -454,7 +583,7 @@ def set_default_card(page, last4: str, *, email: str) -> None:
             logger.info("[换绑] %s 已把 %s 设为默认", email, last4)
             return
         last_err = "菜单里没有「设为默认」项（该卡可能已是默认）"
-        logger.warning("[换绑] %s 设默认第 %s 次未命中菜单项", email, attempt)
+        logger.warning("[换绑] %s 设默认第 %s 次未命中菜单项：%s", email, attempt, _menu_items(page))
     # 已是默认时菜单不出现该项：回读确认一次，确认了就不算失败。
     cards = read_payment_methods(page)
     if any(c["last4"] == last4 and c["default"] for c in cards):
