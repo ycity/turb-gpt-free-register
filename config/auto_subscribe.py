@@ -116,6 +116,14 @@ AUTO_SUBSCRIBE_ROTATE_2FA_MAX_ATTEMPTS = 6
 # 名单清掉后下一拍就会接着换。
 AUTO_SUBSCRIBE_ROTATE_2FA_SKIP_IDS = ""
 
+# 订阅成功后，还没有 2FA 的号自动补开（首次设置 2FA）。
+#
+# 2026-12-12 用户定的规矩。候选筛选不看 2FA，注册时 2FA 没开成的号（被 403 拦、
+# 或 ENABLE_2FA 关着时注册的）照样会被自动订掉——#280 就是这样订成 Team 的，
+# 付费后一直没有 2FA。已付费、过了等待期还没有密钥的号，由调度线程排队补开；
+# 等待期、重试次数、退避和跳过名单沿用上面换绑那一套。设为 False 关闭。
+AUTO_SUBSCRIBE_SETUP_2FA_AFTER_SUB = True
+
 # 同步等支付结果的上限（秒）。各等待环节自身都有超时（会话级 900s），
 # 这里只是兜底：超过就按"已发起、结果未知"返回，不无限阻塞调度线程。
 AUTO_SUBSCRIBE_PAY_WAIT_SEC = 1800.0
@@ -138,5 +146,6 @@ apply_env_overrides(globals(), {
     'AUTO_SUBSCRIBE_ROTATE_2FA_DELAY_MIN': 'float',
     'AUTO_SUBSCRIBE_ROTATE_2FA_MAX_ATTEMPTS': 'int',
     'AUTO_SUBSCRIBE_ROTATE_2FA_SKIP_IDS': 'str',
+    'AUTO_SUBSCRIBE_SETUP_2FA_AFTER_SUB': 'bool',
     'AUTO_SUBSCRIBE_PAY_WAIT_SEC': 'float',
 })

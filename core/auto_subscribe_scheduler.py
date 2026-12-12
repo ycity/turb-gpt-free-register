@@ -1204,13 +1204,235 @@ def _note_rotate_2fa(res: dict) -> dict:
     return res
 
 
+# ---- 订阅成功后给还没有 2FA 的号补开 ----
+#
+# 候选筛选（find_candidates）不看 2FA，注册时 2FA 没开成的号照样会被订掉，付费后
+# 账号表里一直没有密钥（2026-12-12 #280：注册后自动开 2FA 被 403 拦下，照样订成
+# Team）。已付费、过了等待期还没有 totp_secret 的号，这里排队补开。
+#
+# 走的是「开启2FA」按钮那条后台队列（core.twofa_service），不是换绑——换绑要旧
+# 密钥，这些号本来就没有。等待期、重试次数、退避、跳过名单沿用上面换绑那一套。
+# 入队是异步的，结果等 future 完成时经回调记回来。
+_SETUP_2FA_KEY = "auto_sub_setup_2fa"     # 账号 id -> {"n": 已试次数, "last": 时间戳, "error": ...}
+_SETUP_2FA_TRIGGER = "sub_auto"
+_LAST_SETUP_2FA: dict = {}
+_SETUP_2FA_LOCK = threading.Lock()        # 回调在 2FA 队列的线程里跑，和调度线程都会改状态
+
+
+def _setup_2fa_enabled() -> bool:
+    return bool(_cfg("AUTO_SUBSCRIBE_SETUP_2FA_AFTER_SUB", True))
+
+
+def missing_2fa_due(now: float | None = None) -> list[dict]:
+    """已付费、库里没有 2FA 密钥、过了等待期的号，按付费时间先后。"""
+    from core import db
+
+    now = time.time() if now is None else now
+    delay = _rotate_2fa_delay_sec()
+    skip = _rotate_2fa_skip_ids()
+    out: list[dict] = []
+    try:
+        raw = db.list_accounts(limit=5000, archived="0")
+        rows = raw.get("items") if isinstance(raw, dict) else (raw or [])
+    except Exception:  # noqa: BLE001
+        logger.exception("[自动订阅] 读取账号失败（订阅后补开 2FA）")
+        return out
+    for r in rows:
+        if str(r.get("totp_secret") or "").strip():
+            continue
+        aid = int(r.get("id") or 0)
+        if aid <= 0 or aid in skip:
+            continue
+        # 已知停用的号不补：登录只会撞 account_deactivated。口径同 find_candidates
+        if (str(r.get("live_check_status") or "") == "deactivated"
+                or _is_dead_account_error(str(r.get("live_check_error") or ""))):
+            continue
+        age = _paid_seconds_ago(r, now)
+        if age is None or age < delay:
+            continue
+        out.append(r)
+    out.sort(key=lambda r: str(r.get("paid_at") or ""))
+    return out
+
+
+def _setup_2fa_state() -> dict:
+    try:
+        state = _meta_json(_SETUP_2FA_KEY, {})
+    except Exception:  # noqa: BLE001
+        state = {}
+    return state if isinstance(state, dict) else {}
+
+
+def _save_setup_2fa_state(state: dict) -> None:
+    try:
+        from core import db
+        db.set_meta(_SETUP_2FA_KEY, json.dumps(state, ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        logger.exception("[自动订阅] 写入补开 2FA 重试状态失败")
+
+
+def _account_pay_session_active(account_id: int) -> bool:
+    """这个号的支付会话还没结束（多半是套餐确认还在轮询）。
+
+    开 2FA 要重新认证，会把支付会话手里的 accessToken 作废，确认线程就会把
+    刚付成功的单判成"未生效"并回滚。等待期（10 分钟）本来就比确认窗口
+    （约 3.5 分钟）长，这里是多留的一道保险。
+    """
+    try:
+        from core.vcc_pay_session import list_active
+        sess = list_active()
+        return bool(sess) and int(getattr(sess, "account_id", 0) or 0) == int(account_id)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _setup_2fa_retry_proxy(acc: dict, attempts: int, previous_error: str) -> str | None:
+    """上一次补开是被 403 拦的（出口被 Cloudflare 拦，和号无关）：这次换一个代理池出口。
+
+    账号自己保存的出口不动，只是这一次不用它——后续查活、换绑仍按原来的出口走
+    （和 core.totp_rotate_service._fresh_login 的"403 换下一个"同一个思路）。
+    按已试次数在池子里往后轮，免得每次都撞同一个备用出口；没有别的出口返回 None。
+    """
+    if "403" not in str(previous_error or ""):
+        return None
+    try:
+        from config import proxy as proxy_cfg
+        saved = str(acc.get("proxy_used") or "").strip()
+        alts = [str(p).strip() for p in (getattr(proxy_cfg, "PROXY_POOL", None) or [])
+                if str(p).strip() and str(p).strip() != saved]
+    except Exception:  # noqa: BLE001 - 读不到池子就沿用原出口
+        return None
+    if not alts:
+        return None
+    return alts[(max(1, attempts) - 1) % len(alts)]
+
+
+def setup_missing_2fa_once(now: float | None = None) -> dict:
+    """给"已付费但还没有 2FA"的号排队补开，一次最多一个。
+
+    和 rotate_imported_2fa_once 一样由调度线程每拍在独立线程里触发（见
+    start_rotate_2fa_tick）。这里只负责入队，登录 + enroll + 激活在 2FA 队列
+    的线程里跑，结果经 future 的回调记回来。
+    """
+    now = time.time() if now is None else now
+    if not _setup_2fa_enabled():
+        return _note_setup_2fa({"ok": True, "account_id": None, "reason": "订阅后补开 2FA 未启用"})
+
+    from core import twofa_service
+
+    due = missing_2fa_due(now)
+    with _SETUP_2FA_LOCK:
+        state = _setup_2fa_state()
+        due_keys = {str(int(a.get("id") or 0)) for a in due}
+        stale = [k for k in state if k not in due_keys]
+        for k in stale:
+            state.pop(k, None)       # 已经有密钥/归档了，重试记录留着没用
+        if stale:
+            _save_setup_2fa_state(state)
+
+    limit = _rotate_2fa_max_attempts()
+    picked = None
+    for acc in due:
+        aid = int(acc.get("id") or 0)
+        # 别人的活儿在进行中就让路：「开启2FA」按钮、重启后重排的
+        if str(acc.get("totp_setup_status") or "") in {"queued", "running"}:
+            continue
+        if _account_pay_session_active(aid):
+            continue
+        rec = state.get(str(aid)) or {}
+        n = int(rec.get("n") or 0) if isinstance(rec, dict) else 0
+        if n >= limit:
+            continue                # 试够了，等人工；status() 的 rotate_2fa.setup_backoff 里看得到
+        if n and now - float(rec.get("last") or 0) < _ROTATE_2FA_BACKOFF_SEC * n:
+            continue
+        picked = (acc, n + 1, rec if isinstance(rec, dict) else {})
+        break
+
+    if picked is None:
+        return _note_setup_2fa({"ok": True, "account_id": None})
+
+    acc, attempt, rec = picked
+    aid = int(acc.get("id") or 0)
+    proxy = _setup_2fa_retry_proxy(acc, attempt - 1, str(rec.get("error") or ""))
+    if proxy:
+        logger.info("[自动订阅] 账号 #%s 上次补开 2FA 被出口拦（403），这次换出口重试：%s",
+                    aid, proxy.split("@")[-1])
+    else:
+        proxy = str(acc.get("proxy_used") or "") or None
+    res = twofa_service.enqueue_account_totp_setup(
+        account_id=aid,
+        email=str(acc.get("email") or ""),
+        access_token=str(acc.get("access_token") or "").strip(),
+        trigger=_SETUP_2FA_TRIGGER,
+        proxy=proxy,
+    )
+    if res.get("busy"):
+        # 刚被别人排上，不算这次失败；下一拍看到 queued/running 自己让路
+        return _note_setup_2fa({"ok": True, "account_id": aid, "reason": "已有 2FA 任务在进行"})
+
+    accepted = bool(res.get("accepted"))
+    err = "" if accepted else str(res.get("error") or "入队失败")[:200]
+    with _SETUP_2FA_LOCK:
+        state = _setup_2fa_state()
+        state[str(aid)] = {"n": attempt, "last": now, "error": err}   # 先记账，结果回来再改
+        _save_setup_2fa_state(state)
+    if not accepted:
+        logger.warning("[自动订阅] 账号 #%s 订阅后补开 2FA 入队失败（第 %d 次）：%s", aid, attempt, err)
+    else:
+        future = res.get("future")
+        if future is not None:
+            future.add_done_callback(lambda done, _aid=aid, _n=attempt: _setup_2fa_done(_aid, _n, done))
+        logger.info("[自动订阅] 账号 #%s 已付费且没有 2FA，已排队自动开启（第 %d 次）", aid, attempt)
+    return _note_setup_2fa({"ok": accepted, "account_id": aid, "attempt": attempt, "error": err})
+
+
+def _setup_2fa_done(account_id: int, attempt: int, future) -> None:
+    """2FA 队列跑完一次补开：成功清掉重试记录，失败记下原因（在 2FA 队列的线程里跑）。"""
+    try:
+        if future.cancelled():
+            err = "任务被取消"
+        else:
+            exc = future.exception()
+            if exc is not None:
+                err = "%s: %s" % (type(exc).__name__, exc)
+            else:
+                res = future.result() or {}
+                err = "" if res.get("ok") else str(res.get("error") or "2FA 设置失败")
+        err = err[:200]
+        with _SETUP_2FA_LOCK:
+            state = _setup_2fa_state()
+            rec = state.get(str(account_id)) or {}
+            if int(rec.get("n") or 0) != attempt:
+                return              # 记录已经被更新的一试覆盖，不碰
+            if err:
+                state[str(account_id)] = {"n": attempt, "last": time.time(), "error": err}
+            else:
+                state.pop(str(account_id), None)
+            _save_setup_2fa_state(state)
+        if err:
+            logger.warning("[自动订阅] 账号 #%s 订阅后补开 2FA 失败（第 %d 次）：%s", account_id, attempt, err)
+        else:
+            logger.info("[自动订阅] 账号 #%s 已付费，自动开启 2FA 完成", account_id)
+        _note_setup_2fa({"ok": not err, "account_id": account_id, "attempt": attempt, "error": err})
+    except Exception:  # noqa: BLE001 - 回调里抛的异常没人接，只能打进日志
+        logger.exception("[自动订阅] 记录补开 2FA 结果失败")
+
+
+def _note_setup_2fa(res: dict) -> dict:
+    global _LAST_SETUP_2FA
+    res["at"] = _now_sgt().isoformat(timespec="seconds")
+    with _LOCK:
+        _LAST_SETUP_2FA = res
+    return res
+
+
 _ROTATE_THREAD: threading.Thread | None = None
 
 
 def start_rotate_2fa_tick() -> None:
-    """调度线程每拍调用：起一个线程做订阅后的 2FA 换绑检查；上一拍还没结束就不重起。"""
+    """调度线程每拍调用：起一个线程做订阅后的 2FA 检查（换绑 + 补开）；上一拍还没结束就不重起。"""
     global _ROTATE_THREAD
-    if not _rotate_2fa_enabled():
+    if not _rotate_2fa_enabled() and not _setup_2fa_enabled():
         return
     with _LOCK:
         t = _ROTATE_THREAD
@@ -1226,24 +1448,37 @@ def _rotate_2fa_worker() -> None:
         rotate_imported_2fa_once()
     except Exception:  # noqa: BLE001 - 兜底任务不能拖垮调度线程
         logger.exception("[自动订阅] 订阅后换绑 2FA 检查异常")
+    try:
+        setup_missing_2fa_once()
+    except Exception:  # noqa: BLE001 - 同上，换绑出过异常也要接着查补开
+        logger.exception("[自动订阅] 订阅后补开 2FA 检查异常")
 
 
 def _rotate_2fa_status() -> dict:
-    """给 status() 用：待换绑的导入号、失败退避情况、最近一次结果。"""
+    """给 status() 用：待换绑的导入号、待补开 2FA 的付费号、失败退避情况、最近一次结果。"""
     with _LOCK:
         last = dict(_LAST_ROTATE)
+        setup_last = dict(_LAST_SETUP_2FA)
     out: dict = {"enabled": _rotate_2fa_enabled(),
                  "delay_min": round(_rotate_2fa_delay_sec() / 60.0, 1),
                  "max_attempts": _rotate_2fa_max_attempts(),
                  "skip_ids": sorted(_rotate_2fa_skip_ids()),
                  "running": _ROTATE_THREAD is not None and _ROTATE_THREAD.is_alive(),
-                 "pending": [], "backoff": {}, "last": last}
+                 "pending": [], "backoff": {}, "last": last,
+                 "setup_enabled": _setup_2fa_enabled(),
+                 "setup_pending": [], "setup_backoff": {}, "setup_last": setup_last}
     try:
         out["backoff"] = {k: int(v.get("n") or 0) for k, v in _rotate_2fa_state().items()
                           if isinstance(v, dict)}
         out["pending"] = [int(a.get("id") or 0) for a in rotate_2fa_due()]
     except Exception:  # noqa: BLE001 - 状态展示失败不挡住整个 status
         logger.debug("[自动订阅] 读取订阅后换绑 2FA 状态失败", exc_info=True)
+    try:
+        out["setup_backoff"] = {k: int(v.get("n") or 0) for k, v in _setup_2fa_state().items()
+                                if isinstance(v, dict)}
+        out["setup_pending"] = [int(a.get("id") or 0) for a in missing_2fa_due()]
+    except Exception:  # noqa: BLE001
+        logger.debug("[自动订阅] 读取订阅后补开 2FA 状态失败", exc_info=True)
     return out
 
 
@@ -1911,7 +2146,7 @@ def _loop() -> None:
         with _LOCK:
             global _LAST
             _LAST = res
-        # 订阅后的 2FA 换绑另起线程、排在整点判断之后：不推迟订阅，上一拍还没换完就不重起
+        # 订阅后的 2FA 换绑/补开另起线程、排在整点判断之后：不推迟订阅，上一拍还没干完就不重起
         try:
             start_rotate_2fa_tick()
         except Exception:  # noqa: BLE001 - 兜底任务不能拖垮调度线程
