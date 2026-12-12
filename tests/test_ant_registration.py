@@ -265,9 +265,11 @@ class FakePage:
 class FlowProgressTest(unittest.TestCase):
     """ant_register_flow 的进度标记：密码提交成功才置位；尾段失败抛 RegistrationAdvanced 并带密码。"""
 
-    def _run(self, tail_url, session=None, with_progress=True, route="link", birthdate_dialog=False):
+    def _run(self, tail_url, session=None, with_progress=True, route="link", birthdate_dialog=False,
+             body_text=""):
         page = FakePage()
         page.session = session
+        page.body_text = body_text
         clock = [1000.0]
         state = {"dialog_open": False, "confirmed": 0}
         self._last_state = state
@@ -374,6 +376,30 @@ class FlowProgressTest(unittest.TestCase):
         self.assertNotIsInstance(exc, bridge.RegistrationAdvanced)
         self.assertIn("验证码页未出现密码入口", str(exc))
         self.assertEqual(progress, {})
+
+    def test_create_account_failed_on_the_password_page_is_not_half_registered(self):
+        """回归（2026-12-12 任务 #539）：提交密码后页面提示「创建账户失败，请重试」。
+        账号没有建出来，不能当成半注册（占邮箱 + 白等 8 分钟）。"""
+        result, exc, _progress = self._run(
+            "https://auth.openai.com/create-account/password?auth_page=x",
+            body_text="电子邮件地址 编辑 至少 12 个字符 创建账户失败，请重试 继续")
+        self.assertIsNone(result)
+        self.assertIsInstance(exc, bridge.AccountCreationRejected)
+        self.assertNotIsInstance(exc, bridge.RegistrationAdvanced)
+
+    def test_english_notice_is_recognised_too(self):
+        _result, exc, _progress = self._run(
+            "https://auth.openai.com/create-account/password?auth_page=x",
+            body_text="Email address Edit Account creation failed. Please try again. Continue")
+        self.assertIsInstance(exc, bridge.AccountCreationRejected)
+
+    def test_staying_on_the_password_page_without_a_notice_also_fails_fast(self):
+        """认不出提示文案（换了语言/措辞）时也不能一直等：75 秒后同样按没建号失败，
+        而且远早于 8 分钟的尾段超时。"""
+        result, exc, _progress = self._run("https://auth.openai.com/create-account/password?auth_page=x")
+        self.assertIsNone(result)
+        self.assertIsInstance(exc, bridge.AccountCreationRejected)
+        self.assertIn("仍停在创建密码页", str(exc))
 
     def test_birthdate_confirm_dialog_is_accepted(self):
         """回归（2026-11-23 任务 #218，年龄 21）：资料页点「继续」后弹「你正在将出生日期设置为…」确认框。

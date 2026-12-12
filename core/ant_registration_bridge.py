@@ -57,6 +57,12 @@ class TakeoverLoginFailed(RuntimeError):
     邮箱池状态不需要变动，调用方如实报告即可。"""
 
 
+class AccountCreationRejected(RuntimeError):
+    """提交密码后 OpenAI 没给建号：页面停在创建密码页并提示「创建账户失败，请重试」
+    （2026-12-12 在 1024proxy 出口上实测）。账号没有建出来，邮箱可以放回池子，
+    本轮的实例也不是账号的资产。"""
+
+
 _SIGNUP_TIMEOUT = 420  # 全链超时（秒）
 
 # 「使用密码继续」的多语言文案（Cloak 流实测 ja/en/zh 三态）
@@ -162,6 +168,25 @@ def _feed_otp_round(page, email: str, otp_state: dict) -> bool:
     otp_state["round"] = n
     otp_state["last_submit"] = time.time()
     return True
+
+
+# 创建密码页上的建号失败提示。页面语言跟着浏览器走（实测是简中），中英都认。
+_CREATE_FAILED_MARKERS = ("创建账户失败", "创建帐户失败", "创建账号失败", "account creation failed",
+                         "couldn't create your account", "could not create your account")
+# 密码提交后还停在创建密码页多久就认定被拒：认出失败提示 8 秒后就走；没认出提示（换了文案）
+# 也不干等到尾段超时（8 分钟），75 秒就走。
+_CREATE_FAILED_NOTICE_SECONDS = 8
+_CREATE_FAILED_STUCK_SECONDS = 75
+
+
+def _create_account_failed(page) -> bool:
+    """创建密码页上是否出现了建号失败的提示。读不到页面文字按没出现处理。"""
+    try:
+        text = str(page.evaluate("() => (document.body && document.body.innerText) || ''") or "")
+    except Exception:  # noqa: BLE001
+        return False
+    low = text.lower()
+    return any(str(marker).lower() in low for marker in _CREATE_FAILED_MARKERS)
 
 
 def _submit_password(page, email: str, password: str, deadline: float, *, takeover: str = "") -> None:
@@ -423,6 +448,14 @@ def ant_register_flow(email: str, *, proxy: str, password: str = "",
                         and time.time() - password_submit_ts > 12):
                     # 接管：密码提交 12s 后还停在密码页 = 密码没被接受，等下去没有意义
                     raise TakeoverLoginFailed("密码页停留超过 12s：密码未被接受")
+                if not takeover and password_submit_ts and "/create-account/password" in url:
+                    stuck = time.time() - password_submit_ts
+                    # 注册：密码提交后还停在创建密码页 = OpenAI 没给建号。当成半注册会把邮箱占成
+                    # failed、还会白等 8 分钟，所以这里直接按「没建号」失败。
+                    if (stuck > _CREATE_FAILED_NOTICE_SECONDS and _create_account_failed(page)) \
+                            or stuck > _CREATE_FAILED_STUCK_SECONDS:
+                        raise AccountCreationRejected(
+                            f"{email} 提交密码 {int(stuck)}s 后仍停在创建密码页（OpenAI 没有建号）")
                 if _detect_challenge(page).get("active"):
                     cg_steady_since = None
                     _wait_out_challenge(page, timeout=75.0, step="reg_tail")
@@ -480,7 +513,7 @@ def ant_register_flow(email: str, *, proxy: str, password: str = "",
                     time.sleep(2.0)
                     continue
                 cg_steady_since = None
-            except (EmailHasUnknown2FA, OtpRoundFailed, TakeoverLoginFailed):
+            except (EmailHasUnknown2FA, OtpRoundFailed, TakeoverLoginFailed, AccountCreationRejected):
                 # 这些是明确的终局信号，必须冒泡。下面那条兜底只用来接页面抖动类异常——
                 # 之前它们和普通异常一起被吞成一条 debug 日志，「撞上未知 2FA 就废弃邮箱」
                 # 的约定因此从未真正生效（只会干等到超时）。
@@ -729,6 +762,16 @@ def run_ant_registration(
             pass
         return {"success": False, "email": email, "network_traffic": None,
                 "error": f"EmailHasUnknown2FA: {exc}"}
+    except AccountCreationRejected as exc:
+        # 提交密码后被拒：OpenAI 没有建号，邮箱没被用掉——放回可用
+        logger.warning("[Ant注册] %s", exc)
+        try:
+            if email:
+                release_email(email, status="available", note=f"Ant注册失败: {str(exc)[:180]}")
+        except Exception:
+            pass
+        return {"success": False, "email": email, "network_traffic": None,
+                "error": f"AccountCreationRejected: {exc}"}
     except RegistrationAdvanced as exc:
         # 半注册：OpenAI 侧已有账号+本轮密码，但邮箱验证/资料未完成。
         # 不回 available（会被再领去注册白撞），标 failed 留给补密码接管。
