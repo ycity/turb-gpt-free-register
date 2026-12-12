@@ -437,9 +437,16 @@ def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None
         if pw_result == "mfa_failed":
             mfa_failed = True
         elif pw_result == "next_step":
-            if _is_mfa_challenge_page(driver):
-                mfa_failed = not _fill_mfa_challenge_if_present(
-                    driver, email, timeout=75)
+            # MFA 页可能在密码提交后延迟渲染（OpenAI 服务端处理慢时，跳转落在
+            # 密码 12s 检查窗口之后），单次检查会漏掉这个竞态、错拿旧页面状态
+            # 下结论，随后在 mfa-challenge 页傻等 callback 直到超时（2026-12-01 #137）。
+            # 这里循环复检一段时间，稳定不在 MFA 页才认定登录完成。
+            for _ in range(6):
+                if _is_mfa_challenge_page(driver):
+                    mfa_failed = not _fill_mfa_challenge_if_present(
+                        driver, email, timeout=75)
+                    break
+                time.sleep(3)
             if not mfa_failed:
                 logger.info("[Codex][Browser] 账号已用密码完成登录，直接进入后续步骤")
                 return
@@ -1430,14 +1437,51 @@ def _do_phone_verification_if_present(driver) -> None:
             pass
 
 
-def _finish_consent_workspace(driver) -> str:
+def _finish_consent_workspace(driver, email: str = "") -> str:
     """点击 Codex consent/workspace 页面里的继续/允许按钮，直到 callback。"""
-    end = time.time() + int(_roxy_cfg.ROXY_CODEX_CALLBACK_TIMEOUT)
+    callback_timeout = int(_roxy_cfg.ROXY_CODEX_CALLBACK_TIMEOUT)
+    end = time.time() + callback_timeout
+    mfa_last_fill = 0.0
+    mfa_seen = False
+    phone_done = False
     while time.time() < end:
         callback = _extract_callback_url_from_any_window(driver)
         if callback:
             return callback
         current = str(driver.current_url or "")
+        # MFA 页可能在本函数开始后才渲染出来（OpenAI 服务端延迟可达几十秒，
+        # 晚于密码阶段的检查窗口）。页面没有 consent 按钮，不在这里补填 TOTP
+        # 的话整个循环只能空转到超时（2026-12-01 #137 实测两轮都栽在这）。
+        # 判定不能用 _is_mfa_challenge_page 单打独斗：它以 DOM 里的
+        # form[action*=mfa-challenge] 为准，页面结构一改就静默返回 False
+        # （URL fallback 只在 JS 异常时才走）。这里补一个 URL 判断；
+        # 误判成 MFA 页也无害——填码函数内部找不到可见输入框只会空转。
+        # SPA 通过验证后 URL 不变，靠 30s 节流防止重复填码；手机步骤做过之后
+        # URL 可能还停在 mfa-challenge，那时只认 DOM 判断。
+        in_mfa = "/mfa-challenge" in current.lower() and not phone_done
+        if (email and time.time() - mfa_last_fill > 30
+                and (in_mfa or _is_mfa_challenge_page(driver))):
+            mfa_seen = True
+            logger.info("[Codex][Browser] 等 callback 期间发现 MFA 页，补填 TOTP")
+            mfa_last_fill = time.time()
+            try:
+                _fill_mfa_challenge_if_present(driver, email, timeout=20)
+            except Exception as exc:  # noqa: BLE001 - 填码失败继续等，节流后重试
+                logger.info("[Codex][Browser] MFA 补填未通过：%s", str(exc)[:120])
+        # 2FA 通过之后 OpenAI 才把页面带到「添加手机号」。主流程里的手机验证
+        # 那一步跑在本函数之前，那时 2FA 页还没出来，已被判成"不需要"跳过；
+        # 不在这里补做，页面会一直停在 add-phone 直到超时（2026-12-12 #177
+        # 两次都栽在这）。只在页面确实是 add-phone 表单（或补填过 2FA 之后
+        # 出现短信验证码页）时进，且只进一次——函数自己会换号重试到成功或抛错。
+        if not phone_done and (_has_strict_add_phone_form(driver)
+                               or (mfa_seen and _is_phone_code_page(driver))):
+            logger.info("[Codex][Browser] 等 callback 期间进入手机号页，补做手机验证")
+            phone_done = True
+            _do_phone_verification_if_present(driver)
+            # 买号、等短信会把原来的等待窗口用掉大半，callback 要重新计时，
+            # 否则手机验证刚过就没时间等授权跳转了。
+            end = time.time() + callback_timeout
+            continue
         clicked = False
         for selectors in [
             ["//button[contains(., 'Allow')]", "//button[contains(., 'Authorize')]", "//button[contains(., 'Continue')]"],
@@ -1558,7 +1602,7 @@ def _run_roxy_codex_oauth_once(
         logger.info("[Codex][Browser] 检查是否需要手机号验证")
         _do_phone_verification_if_present(driver)
         logger.info("[Codex][Browser] 手机验证处理完成/无需处理，等待授权确认和 callback")
-        callback_url = _finish_consent_workspace(driver)
+        callback_url = _finish_consent_workspace(driver, email=email)
         code = proto._extract_code(callback_url, state)
         logger.info("[Codex][Browser] 已捕获 callback code：%s...", code[:24])
 
