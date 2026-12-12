@@ -136,6 +136,33 @@ class AcquireTest(unittest.TestCase):
         res = self._run({"US": ["1.1.1.1:8080"]}, {"1.1.1.1": True})
         self.assertTrue(res["proxy"].startswith("http://"))
 
+    def test_regions_argument_limits_the_countries(self):
+        """传了国家范围就只在范围里取（注册完要换成池出口，国家得跟代理池对得上）。"""
+        self.regions_asked = []
+
+        def fake_fetch(region, num, minutes=0):
+            self.regions_asked.append(region)
+            return ["%s:1" % {"SG": "5.5.5.5", "US": "6.6.6.6", "JP": "7.7.7.7"}[region]]
+
+        verified = patch.object(rp, "verify_exit",
+                                return_value={"ok": True, "country": "XX", "detail": "HTTP 200"})
+        defaults = patch.object(rp, "_candidate_regions",
+                                side_effect=AssertionError("传了范围就不该再读默认国家表"))
+        with patch("core.team_checkout_service.fetch_1024proxy_ips", side_effect=fake_fetch), verified, defaults:
+            res = rp.acquire_register_proxy(regions=["sg", " US ", "", "JP"])
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["region"], "SG", "传进来的国家要规范成大写，顺序按传入的来")
+        self.assertEqual(self.regions_asked, ["SG"])
+
+    def test_empty_regions_argument_uses_the_default_list(self):
+        fetch = patch("core.team_checkout_service.fetch_1024proxy_ips", side_effect=RuntimeError("该地区无货"))
+        defaults = patch.object(rp, "_candidate_regions", return_value=["DE"])
+        with fetch as fetch_mock, defaults as defaults_mock:
+            res = rp.acquire_register_proxy(regions=[])
+        self.assertFalse(res["ok"])
+        defaults_mock.assert_called_once_with()
+        self.assertEqual([c.args[0] for c in fetch_mock.call_args_list], ["DE"])
+
 
 class RegionPoolTest(unittest.TestCase):
     def test_regions_are_shuffled(self):

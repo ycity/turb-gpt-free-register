@@ -178,11 +178,12 @@ def verify_exit(proxy_url: str, *, timeout: float = 20.0) -> dict:
 
 
 def acquire_register_proxy(*, minutes: int = 0, attempts: int = 0,
-                           verify: bool | None = None) -> dict:
+                           verify: bool | None = None, regions: list[str] | None = None) -> dict:
     """取一个可用的注册出口。
 
     每一轮换一个国家、取一批 IP，逐个验；某个 IP 不通就换下一个，
-    换到可用为止。全部用尽才返回失败。
+    换到可用为止。全部用尽才返回失败。regions 限定在这几个国家里取（内部会打乱）；
+    不传或传空就用配置里的默认国家表。
 
     返回 {ok, proxy, country, region, detail, tried}。
     """
@@ -194,7 +195,9 @@ def acquire_register_proxy(*, minutes: int = 0, attempts: int = 0,
 
     from core.team_checkout_service import fetch_1024proxy_ips
 
-    regions = _candidate_regions()
+    regions = [str(r).strip().upper() for r in (regions or []) if str(r).strip()]
+    random.shuffle(regions)
+    regions = regions or _candidate_regions()
     tried: list[str] = []
     used = 0
     skipped_bad: list[str] = []

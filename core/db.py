@@ -748,6 +748,32 @@ def set_meta(key: str, value: str) -> None:
         )
 
 
+def cycle_meta(key: str, values: list[str], default: str | None = None) -> str:
+    """读出 key 的当前值，并把它改成 values 里的下一个，返回读到的值。
+
+    读和写在同一个事务里，几个进程同时调用也不会拿到同一个值两次。
+    用于"逐次交替"这类要跨重启记住的小状态。当前值不在 values 里
+    （从没设过，或名单改过）按 default 处理；values 只有一个元素时等于原样返回。
+    """
+    values = [str(v) for v in (values or [])]
+    if not values:
+        raise ValueError("cycle_meta 需要至少一个取值")
+    _ensure_sqlite()
+    with closing(_sqlite_conn()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT value FROM storage_meta WHERE key=?", (str(key),)).fetchone()
+        current = str(row[0]) if row else ""
+        if current not in values:
+            current = str(default) if default is not None else values[0]
+        nxt = values[(values.index(current) + 1) % len(values)]
+        conn.execute(
+            "INSERT INTO storage_meta(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(key), nxt),
+        )
+    return current
+
+
 def _reserve_account_id_floor(conn, value: int) -> None:
     conn.execute("""INSERT INTO storage_meta(key,value) VALUES('account_id_high_watermark',?)
                     ON CONFLICT(key) DO UPDATE SET value=MAX(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER))""",

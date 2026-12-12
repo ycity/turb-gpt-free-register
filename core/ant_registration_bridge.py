@@ -298,6 +298,7 @@ def ant_register_flow(email: str, *, proxy: str, password: str = "",
     的半注册）。"password" = 从登录页用已有密码登录后补完；"otp" = 没有密码，用一次性
     验证码登录后补完。两种都复用注册的后半程（邮箱验证码 → 资料页 → 取令牌），
     接管模式不动 progress。失败抛 TakeoverLoginFailed。
+
     """
     takeover = str(takeover or "").strip().lower()
     if takeover not in ("", "password", "otp"):
@@ -658,6 +659,200 @@ def pick_ant_proxy(explicit: str | None = None) -> str:
     return random.choice(pool)
 
 
+EXIT_KIND_POOL = "proxy_pool"
+EXIT_KIND_1024 = "1024proxy"
+_NEXT_EXIT_KIND_KEY = "registration_exit_next_kind"
+
+
+def _exit_hostport(proxy: str) -> str:
+    """记录用的 host:port——不落代理里的账号密码。"""
+    try:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(str(proxy or ""))
+        return ("%s:%s" % (parsed.hostname, parsed.port)) if parsed.hostname else ""
+    except Exception:
+        return ""
+
+
+def claim_registration_exit_kind() -> str:
+    """取这一次注册该用的出口来源，同时把"下一次"切成另一种。
+
+    顺序存在 storage_meta 里：调度器和手动发起共用同一个计数，重启也不丢。
+    """
+    from core import db
+
+    return str(db.cycle_meta(_NEXT_EXIT_KIND_KEY, [EXIT_KIND_POOL, EXIT_KIND_1024],
+                             default=EXIT_KIND_POOL))
+
+
+def _pool_replacement_for(temp_proxy: str, region_label: str) -> tuple[str, str, str]:
+    """给刚用 1024proxy 注册完的号挑代理池的长期出口，返回 (落库的代理, 地区标签, 说明)。
+
+    1024proxy 的出口是临时 IP，会话到期就失效，而席位探测、查活、订阅都在之后才跑。
+    优先同地区的池出口（和查活 / 2FA 的 adopt_pool_exit 同一套选法），没有就回落 US；
+    代理池没测出地区时从节点可达的池出口里随机抽一个兜底；都没有才暂时沿用临时出口
+    （地区标签保持 1024· 开头，后面的席位探测 / 查活会再试一次换出口）。
+    """
+    from core.region_proxy import parse_region, pick_pool_exit
+
+    picked, why = pick_pool_exit(region_label)
+    if picked:
+        cc = parse_region(region_label)
+        return picked, ("池·%s" % cc if cc else "池"), why
+    pool = ant_proxy_candidates()
+    if pool:
+        return random.choice(pool), "池", "代理池未测出地区，随机取节点可达的池出口"
+    return temp_proxy, region_label, "代理池没有可用出口，暂时沿用 1024proxy 出口"
+
+
+def _node_fetch_1024_exits(num: int = 2, region: str = "") -> list[str]:
+    """在 Ant 节点上（节点直连的临时实例）调 1024proxy 接口，返回 ip:port 列表。
+
+    接口是白名单制的，只认节点的 IP，服务器调不了，所以这个请求从节点上发。
+    链接（ANT_REGISTER_1024_API_URL）里的会话类型、时长原样沿用，这里只改数量；
+    传了 region 就换成这个国家。
+    """
+    import re as _re
+    from urllib.parse import parse_qsl, urlencode, urlsplit
+
+    from config import antbrowser as _ant_cfg
+
+    base = str(getattr(_ant_cfg, "ANT_REGISTER_1024_API_URL", "") or "").strip()
+    if not base:
+        raise RuntimeError("没配置注册用的 1024proxy 接口（ANT_REGISTER_1024_API_URL）")
+    parts = urlsplit(base)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query["num"] = str(max(1, int(num)))
+    query.setdefault("format", "n")
+    query.setdefault("type", "txt")
+    if str(region or "").strip():
+        query["region"] = str(region).strip()
+    url = parts._replace(query=urlencode(query)).geturl()
+    with _ant_page(None, temp=True) as (page, _ctx, _opened):
+        response = page.goto(url, timeout=30000, wait_until="domcontentloaded")
+        status = getattr(response, "status", None)
+        text = page.inner_text("body")
+    found = list(dict.fromkeys(_re.findall(r"(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})", text or "")))
+    if not found:
+        raise RuntimeError("1024proxy 接口没给出出口（HTTP %s）：%s" % (status, str(text or "").strip()[:120]))
+    logger.info("[Ant注册] 节点取到 %d 个 1024proxy 出口", len(found))
+    return found
+
+
+def _pick_1024_region() -> str:
+    """这次注册让 1024proxy 给哪个国家的出口：从 ANT_REGISTER_1024_REGIONS 里随机挑；留空返回空串。"""
+    from config import antbrowser as _ant_cfg
+
+    regions = [r.strip() for r in str(getattr(_ant_cfg, "ANT_REGISTER_1024_REGIONS", "") or "").split(",") if r.strip()]
+    return random.choice(regions) if regions else ""
+
+
+def _trace_of(page, url: str) -> tuple[str, str]:
+    """打开一个 /cdn-cgi/trace 页面，返回 (出口 IP, 国家)；打不开返回两个空串。"""
+    import re as _re
+
+    try:
+        page.goto(url, timeout=15000, wait_until="domcontentloaded")
+        body = page.inner_text("body") or ""
+    except Exception:  # noqa: BLE001
+        return "", ""
+    found_ip = _re.search(r"\bip=([\d.]+)", body)
+    found_loc = _re.search(r"\bloc=([A-Za-z]{2})\b", body)
+    return (found_ip.group(1) if found_ip else ""), (found_loc.group(1).upper() if found_loc else "")
+
+
+def _node_check_exit(hostport: str) -> dict:
+    """在节点上验一个出口：是不是全程同一个 IP、打不打得开注册入口页、实际出口在哪个国家。
+
+    返回 {ok, country, detail}，不抛异常。
+    动态模式的出口是"每个目标站点一个 IP"：注册要经过 auth.openai.com、chatgpt.com 等好几个域名，
+    各走各的 IP、甚至各在不同的国家（2026-12-12 实测），这种出口不能用——所以拿两个不同域名的
+    trace 对一下出口 IP，对不上就换下一个。接口即使带着 time 也会时不时给出动态端口（同一天实测
+    5 次里 1 次），所以这一步不能省；先对 IP（几秒）再去等注册页（二三十秒），动态出口不用白等。
+    """
+    try:
+        with _ant_page("http://%s" % hostport, temp=True) as (page, _ctx, _opened):
+            ip_main, country = _trace_of(page, "https://chatgpt.com/cdn-cgi/trace")
+            ip_other, _ = _trace_of(page, "https://www.cloudflare.com/cdn-cgi/trace")
+            if ip_main and ip_other and ip_main != ip_other:
+                return {"ok": False, "country": country,
+                        "detail": "出口按目标站点换 IP（%s / %s，动态模式），注册要全程同一个 IP" % (ip_main, ip_other)}
+            response = page.goto("https://chatgpt.com/auth/login", timeout=25000,
+                                 wait_until="domcontentloaded")
+            code = getattr(response, "status", None)
+    except Exception as exc:  # noqa: BLE001 - 出口不通就换下一个，由调用方决定
+        return {"ok": False, "country": "",
+                "detail": "%s: %s" % (type(exc).__name__, str(exc).splitlines()[0][:80])}
+    return {"ok": True, "country": country, "detail": "HTTP %s" % code}
+
+
+def _acquire_1024_exit_via_node() -> dict:
+    """给这次注册取一个 1024proxy 出口，返回 {ok, proxy, country, exit, detail, tried}。
+
+    取和验都在节点上做（各开一个用完即删的临时实例，一共二三十秒）。一次取 2 个逐个验，
+    都不通再取一轮；全不通才算失败，由调用方改用代理池。
+    """
+    tried = []
+    for _round in range(2):
+        try:
+            exits = _node_fetch_1024_exits(2, _pick_1024_region())
+        except Exception as exc:  # noqa: BLE001 - 接口调不通（含 IP 不在白名单）就算这次取不到
+            return {"ok": False, "proxy": "", "country": "", "exit": "",
+                    "detail": str(exc)[:160], "tried": tried}
+        for hostport in exits:
+            tried.append(hostport)
+            result = _node_check_exit(hostport)
+            if result.get("ok"):
+                return {"ok": True, "proxy": "http://%s" % hostport, "country": result.get("country") or "",
+                        "exit": hostport, "detail": result.get("detail") or "", "tried": tried}
+            logger.warning("[Ant注册] 1024proxy 出口 %s 在节点上不通（%s），换下一个",
+                           hostport, result.get("detail"))
+    return {"ok": False, "proxy": "", "country": "", "exit": "",
+            "detail": "试了 %d 个出口在节点上都不通" % len(tried), "tried": tried}
+
+
+def pick_registration_proxy(explicit: str | None = None) -> tuple[str, dict]:
+    """返回 (本轮注册用的代理, 出口来源信息)；来源信息原样记进账号的 extra_json.registration_exit。
+
+    显式传入的代理原样用。否则看 ANT_REGISTER_EXIT_MODE：
+      pool       只用代理池（节点可达的出口里随机抽）
+      1024proxy  只用 1024proxy 的住宅出口（ANT_REGISTER_1024_API_URL）：接口白名单只认节点的 IP，
+                 所以在节点上取、在节点上验，出口的实际国家记在账号上
+      alternate  逐次交替：这次代理池、下次 1024proxy……
+    1024proxy 取不到可用出口时这一次改用代理池——注册不能因为 1024proxy 抽风而停摆；
+    账号上记的是实际用的那一种（fallback_from 注明本来想要哪种）。
+    """
+    proxy = str(explicit or "").strip()
+    if proxy:
+        return proxy, {"kind": "explicit", "exit": _exit_hostport(proxy)}
+    from config import antbrowser as _ant_cfg
+
+    mode = str(getattr(_ant_cfg, "ANT_REGISTER_EXIT_MODE", "pool") or "pool").strip().lower()
+    want = EXIT_KIND_POOL
+    if mode == "1024proxy":
+        want = EXIT_KIND_1024
+    elif mode == "alternate":
+        want = claim_registration_exit_kind()
+    if want != EXIT_KIND_1024:
+        proxy = pick_ant_proxy(None)
+        return proxy, {"kind": EXIT_KIND_POOL, "exit": _exit_hostport(proxy)}
+
+    try:
+        res = _acquire_1024_exit_via_node()
+    except Exception as exc:  # noqa: BLE001 - 取不到就回代理池，别让注册停摆
+        res = {"ok": False, "detail": "%s: %s" % (type(exc).__name__, exc)}
+    if res.get("ok") and res.get("proxy"):
+        proxy = str(res["proxy"])
+        return proxy, {"kind": EXIT_KIND_1024,
+                       "region": str(res.get("country") or "").upper(),
+                       "exit": _exit_hostport(proxy)}
+    logger.warning("[Ant注册] 1024proxy 没拿到可用出口（%s），本次改用代理池",
+                   str(res.get("detail") or "")[:120])
+    proxy = pick_ant_proxy(None)
+    return proxy, {"kind": EXIT_KIND_POOL, "exit": _exit_hostport(proxy), "fallback_from": EXIT_KIND_1024}
+
+
 def run_ant_registration(
     email: str | None,
     name: str,
@@ -669,8 +864,11 @@ def run_ant_registration(
 ) -> dict:
     """Ant Browser 驱动入口（对齐 run_roxy_registration / run_cloak_registration 的签名与返回结构）。
 
-    邮箱按需领取（浏览器驱动惯例：找到输入框才领）；代理不传时从代理池抽一个
-    节点可达的出口——节点裸 IP 被 OpenAI 边缘封禁，_ant_page 强制要求显式代理。
+    邮箱按需领取（浏览器驱动惯例：找到输入框才领）；代理不传时按 ANT_REGISTER_EXIT_MODE
+    决定出口来源（代理池 / 1024proxy / 逐次交替，见 pick_registration_proxy）——节点裸 IP
+    被 OpenAI 边缘封禁，_ant_page 强制要求显式代理。
+    用 1024proxy 注册的号，入库时注册代理就换成代理池的长期出口；实际用的是哪种出口记在
+    extra_json.registration_exit 里。
     注册后的 Codex / 2FA / 单席位探测与其它驱动走同一套开关和钩子。
     """
     from core.account_export import save_account_data
@@ -687,9 +885,10 @@ def run_ant_registration(
         email = acquire_email_after_input(email)
         if on_email_acquired:
             on_email_acquired(email)
-        logger.info("[Ant注册] 驱动开始：%s proxy=%s", email, "explicit" if proxy else "pool")
+        logger.info("[Ant注册] 驱动开始：%s proxy=%s", email, "explicit" if proxy else "auto")
 
-        proxy = pick_ant_proxy(proxy)
+        proxy, exit_info = pick_registration_proxy(proxy)
+        logger.info("[Ant注册] %s 本次出口来源：%s", email, exit_info.get("kind"))
         try:
             from urllib.parse import urlparse as _urlparse
             _pu = _urlparse(str(proxy))
@@ -711,6 +910,17 @@ def run_ant_registration(
 
         codex_result = _codex_step(email, proxy)
 
+        # 用 1024proxy 临时出口注册的号：出口 120 分钟就失效，入库时注册代理就直接记
+        # 代理池的长期出口。注册时那条留在 registration_exit 里备查。
+        save_proxy, save_region = proxy, None
+        if exit_info.get("kind") == EXIT_KIND_1024:
+            save_proxy, save_region, how = _pool_replacement_for(
+                proxy, "1024·%s" % exit_info.get("region", ""))
+            exit_info["pool_exit"] = "" if save_proxy == proxy else _exit_hostport(save_proxy)
+            exit_info["pool_exit_note"] = how
+            logger.info("[Ant注册] %s 用 1024proxy 注册，注册代理换成代理池出口：%s（%s）",
+                        email, _exit_hostport(save_proxy), how)
+
         row_id = save_account_data(
             email=email,
             access_token=info.get("access_token") or "",
@@ -721,9 +931,11 @@ def run_ant_registration(
                 "ant_browser": {"profile_id": info.get("profile_id")},
                 "registration_password": password,
                 "codex": codex_result,
+                "registration_exit": exit_info,
             },
             email_source=resolve_email_source(email),
-            proxy_used=proxy,
+            proxy_used=save_proxy,
+            proxy_region=save_region,
             batch_dir=batch_dir,
         )
         logger.info("[Ant注册] %s 已入库：account_row=%s", email, row_id)
@@ -763,7 +975,7 @@ def run_ant_registration(
         return {"success": False, "email": email, "network_traffic": None,
                 "error": f"EmailHasUnknown2FA: {exc}"}
     except AccountCreationRejected as exc:
-        # 提交密码后被拒：OpenAI 没有建号，邮箱没被用掉——放回可用
+        # 提交密码后被拒：OpenAI 没有建号，邮箱没被用掉——放回可用；本轮实例不是账号的资产，删掉
         logger.warning("[Ant注册] %s", exc)
         try:
             if email:
@@ -803,7 +1015,8 @@ def run_ant_registration(
                                   note=f"Ant注册失败: {str(exc)[:180]}")
         except Exception:
             pass
-        # 已建号的失败沿用 RegistrationAdvanced 前缀，调用方（任务页/自动化脚本）
+        if not advanced:
+            # 已建号的失败沿用 RegistrationAdvanced 前缀，调用方（任务页/自动化脚本）
         # 据此就知道这个邮箱不能当「未消耗」处理
         prefix = "RegistrationAdvanced" if advanced else type(exc).__name__
         return {"success": False, "email": email, "network_traffic": None,

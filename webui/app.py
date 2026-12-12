@@ -120,6 +120,20 @@ def _proxy_name_map() -> dict[str, str]:
     return out
 
 
+def _registration_exit(row: dict) -> dict:
+    """账号注册出口的来源记录（extra_json.registration_exit）；老号没有这个记录，返回空字典。"""
+    raw = row.get("extra_json")
+    if isinstance(raw, str):
+        if not raw.strip():
+            return {}
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return {}
+    exit_info = raw.get("registration_exit") if isinstance(raw, dict) else None
+    return exit_info if isinstance(exit_info, dict) else {}
+
+
 def _registration_proxy_name(row: dict, proxy_names: dict[str, str]) -> str:
     """账号注册所用代理的展示名。
 
@@ -135,20 +149,39 @@ def _registration_proxy_name(row: dict, proxy_names: dict[str, str]) -> str:
     2. 否则用注册时记录的出口地区 proxy_region（形如 1024·US）。1024proxy 的
        出口是现取的临时 IP、不在代理池里、按地址查不到名称，只能靠它。
     3. 都没有时，仅 `skyvern:jp` 这类云浏览器环境标签按原文展示。
+
+    名称前面带注册出口的来源（2026-12-12 起注册的号才有记录）：用 1024proxy 注册的
+    是「1024·US→Zoro-SG」——地区是注册时的出口，箭头后面是入库时换成的代理池出口；
+    用代理池注册的是「池·Zoro-SG」。固化出口会把地区标签改掉，光看名称分不出是
+    哪边注册的，所以单独靠 registration_exit 里的记录。
     """
     raw = str(row.get("proxy_used") or "").strip()
     if raw:
         name = proxy_names.get(_proxy_identity(raw))
         if name:
-            return name
+            return _with_exit_origin(row, name)
     region = str(row.get("proxy_region") or "").strip()
     if region:
-        return region
+        return _with_exit_origin(row, region)
     if not raw:
         return ""
     if _is_proxy_address(raw) or not _ENV_PROXY_TAG_RE.fullmatch(raw):
         return ""
-    return raw
+    return _with_exit_origin(row, raw)
+
+
+def _with_exit_origin(row: dict, name: str) -> str:
+    """按账号记录的注册出口来源给名称加前缀；没有记录（老号）原样返回。"""
+    exit_info = _registration_exit(row)
+    kind = str(exit_info.get("kind") or "")
+    if kind == "1024proxy":
+        if not name or name.startswith("1024"):
+            # 注册代理还没换成池出口：名称本身就是 1024·XX 的地区标签
+            return name or "1024proxy"
+        return "1024·%s→%s" % (str(exit_info.get("region") or "").upper(), name)
+    if kind == "proxy_pool" and name:
+        return "池·%s" % name
+    return name
 
 
 def _compact_account_for_list(row: dict, proxy_names: dict[str, str] | None = None) -> dict:

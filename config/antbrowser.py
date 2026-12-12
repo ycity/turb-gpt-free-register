@@ -50,6 +50,24 @@ ANT_ONE_PROFILE_PER_ACCOUNT: bool = env_str("ANT_ONE_PROFILE_PER_ACCOUNT", "True
 ANT_KEEP_BROWSER_OPEN: bool = env_str("ANT_KEEP_BROWSER_OPEN", "False").lower() in ("1", "true", "yes", "on")
 ANT_DELETE_PROFILE_AFTER_RUN: bool = env_str("ANT_DELETE_PROFILE_AFTER_RUN", "True").lower() in ("1", "true", "yes", "on")
 
+# 注册出口来源（Ant 驱动，没显式传代理时生效）：
+#   pool       只用代理池（PROXY_POOL，去掉 ANT_PROXY_EXCLUDE）—— 2026-12-12 之前的行为
+#   1024proxy  只用 1024proxy 的住宅出口（ANT_REGISTER_1024_API_URL，在节点上取、在节点上验）
+#   alternate  逐次交替：这次代理池、下次 1024proxy……顺序存在库里，重启不丢
+# 用 1024proxy 注册的号，入库时注册代理就换成代理池的长期出口（临时出口会话到期就失效）。
+# 实际用的是哪一种记在账号的 extra_json.registration_exit 里，界面「注册代理」列带前缀。
+ANT_REGISTER_EXIT_MODE: str = env_str("ANT_REGISTER_EXIT_MODE", "pool")
+
+# 注册用的 1024proxy 接口（住宅 IP）。白名单制，白名单里只有 Ant 节点（VPSTOWN）的 IP：
+# 服务器调不了（实测返回 "not added to whitelist"），所以出口是在节点上取、也在节点上验的。
+# 链接里的 region、time 原样沿用（换国家、换会话类型或时长就改这条链接），代码只改 num。
+# 国家参数：Rand = 随机；要指定国家填编号（接口文档：整数），在 ANT_REGISTER_1024_REGIONS 里挑。
+ANT_REGISTER_1024_API_URL: str = env_str(
+    "ANT_REGISTER_1024_API_URL",
+    "https://white.1024proxy.com/premium/white/api?region=Rand&num=2&time=20&format=n&type=txt")
+# 每次注册从哪些国家里随机挑一个（逗号分隔，填接口认的国家编号）；留空 = 用链接里写的 region。
+ANT_REGISTER_1024_REGIONS: str = env_str("ANT_REGISTER_1024_REGIONS", "")
+
 # 新建实例名前缀（实例名 = 前缀-毫秒时间戳-随机hex）
 ANT_PROFILE_NAME_PREFIX: str = env_str("ANT_PROFILE_NAME_PREFIX", "ant")
 

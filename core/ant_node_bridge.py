@@ -152,17 +152,19 @@ def default_otp_waiter(email: str, email_source: str | None = None, *, max_wait:
 
 
 @contextmanager
-def _ant_page(proxy_url: str | None, email: str | None = None):
+def _ant_page(proxy_url: str | None, email: str | None = None, *, temp: bool = False):
     """打开节点实例 + Playwright 连接，yield (page, context, opened)。
 
     退出时关闭页面并清理本轮创建的实例。串行锁保证统一 CDP 入口不互踩。
     proxy_url 为空时从代理池取一个：节点裸 IP 被 OpenAI 边缘封禁，直连必挂；
     且浏览器与后续协议请求必须同 IP（CF cookie 连续性）。
+    temp=True：一次性临时实例——不传代理就是节点直连，用完即删，名字不带邮箱。给"从节点的 IP
+    发个请求"（取 1024proxy 出口）、"在节点上验一下出口"这类小事用，不是账号的实例。
     """
     from playwright.sync_api import sync_playwright
 
     proxy_url = str(proxy_url or "").strip() or None
-    if not proxy_url:
+    if not proxy_url and not temp:
         # 风控红线：绝不静默换池出口。调用方必须显式传账号的注册代理。
         raise RuntimeError(
             "Ant 桥接要求显式代理：请传入账号的注册代理（proxy_used），"
@@ -175,7 +177,7 @@ def _ant_page(proxy_url: str | None, email: str | None = None):
         ctx = None
         browser = None
         try:
-            opened = client.open_profile(proxy_url=proxy_url, email=email)
+            opened = client.open_profile(proxy_url=proxy_url, email=None if temp else email)
             cdp = opened.cdp_url or opened.direct_debug_url
             browser = pw.chromium.connect_over_cdp(cdp, timeout=30000)
             ctx = browser.contexts[0] if browser.contexts else browser.new_context()
@@ -193,7 +195,12 @@ def _ant_page(proxy_url: str | None, email: str | None = None):
                 except Exception:
                     pass
             try:
-                client.cleanup_profile(opened)
+                if temp:
+                    # 临时实例不是账号的资产：不受"注册后保留"影响，用完就删
+                    if opened and opened.profile_id:
+                        client.delete_profile(opened.profile_id)
+                else:
+                    client.cleanup_profile(opened)
             except Exception as exc:
                 logger.warning("[Ant桥] 实例清理失败：%s", exc)
 
