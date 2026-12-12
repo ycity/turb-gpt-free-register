@@ -286,7 +286,8 @@ def _session_expired_page(page) -> bool:
 
 def ant_register_flow(email: str, *, proxy: str, password: str = "",
                       full_name: str | None = None, age: int | None = None,
-                      progress: dict | None = None, takeover: str = "") -> dict:
+                      progress: dict | None = None, takeover: str = "",
+                      instance: dict | None = None) -> dict:
     """Ant 浏览器注册一个新账号，或接管一个半注册账号。成功返回
     {access_token, user_id, user_name, expires, user, account, cookies, profile_id}。
 
@@ -299,6 +300,8 @@ def ant_register_flow(email: str, *, proxy: str, password: str = "",
     验证码登录后补完。两种都复用注册的后半程（邮箱验证码 → 资料页 → 取令牌），
     接管模式不动 progress。失败抛 TakeoverLoginFailed。
 
+    instance（可选）：调用方传入的 dict，实例一打开就记 instance["profile_id"]，
+    供调用方在这次没建号时删掉这个实例（见 _discard_instance_if_no_account）。
     """
     takeover = str(takeover or "").strip().lower()
     if takeover not in ("", "password", "otp"):
@@ -312,7 +315,11 @@ def ant_register_flow(email: str, *, proxy: str, password: str = "",
     if not age:
         age = random.randint(24, 51)
 
-    with _ant_page(proxy, email=email) as (page, ctx, opened):
+    # fresh=True：注册总是新建实例（名=邮箱）。这个实例注册后保留，是账号自己的实例，
+    # 后续登录/换绑按库里的 ant_browser.profile_id 复用它。
+    with _ant_page(proxy, email=email, fresh=True) as (page, ctx, opened):
+        if instance is not None:
+            instance["profile_id"] = opened.profile_id
         deadline = time.time() + _SIGNUP_TIMEOUT
         # 入口必须与生产 Cloak 流一致：chatgpt.com/auth/login 带
         # login_or_signup 提示——直开 auth.openai.com/log-in（纯 login）
@@ -853,6 +860,29 @@ def pick_registration_proxy(explicit: str | None = None) -> tuple[str, dict]:
     return proxy, {"kind": EXIT_KIND_POOL, "exit": _exit_hostport(proxy), "fallback_from": EXIT_KIND_1024}
 
 
+def _discard_instance_if_no_account(instance: dict, email: str) -> None:
+    """注册没建成就删掉本轮新建的实例。
+
+    实例是账号的资产（注册后保留，后续操作复用它）。这次没建号，它只是一次失败的现场：
+    留着会和重试成功的那个同名堆在一起，按实例名找的时候还可能认错。
+    密码已提交（半注册）的不删——那个现场接管时可能用得上。只按本轮记下的 ID 删，不按名字找。
+    """
+    pid = str(instance.get("profile_id") or "")
+    if not pid:
+        return
+    try:
+        from config import antbrowser as _ant_cfg
+
+        if bool(getattr(_ant_cfg, "ANT_KEEP_BROWSER_OPEN", False)):
+            return
+        from core.ant_browser_client import AntBrowserClient
+
+        AntBrowserClient().delete_profile(pid)
+        logger.info("[Ant注册] %s 这次没有建号，已删除本轮新建的实例：%s", email, pid)
+    except Exception as exc:  # noqa: BLE001 - 删不掉只是多留一个实例，不改变这次注册的结果
+        logger.warning("[Ant注册] %s 删除本轮新建的实例失败：%s", email, str(exc)[:160])
+
+
 def run_ant_registration(
     email: str | None,
     name: str,
@@ -869,6 +899,7 @@ def run_ant_registration(
     被 OpenAI 边缘封禁，_ant_page 强制要求显式代理。
     用 1024proxy 注册的号，入库时注册代理就换成代理池的长期出口；实际用的是哪种出口记在
     extra_json.registration_exit 里。
+    没建号的失败（没走到提交密码）会删掉本轮新建的实例；成功和半注册的保留。
     注册后的 Codex / 2FA / 单席位探测与其它驱动走同一套开关和钩子。
     """
     from core.account_export import save_account_data
@@ -879,6 +910,7 @@ def run_ant_registration(
     # 提前初始化：异常分支要用它们决定邮箱去向，不能依赖 try 里的赋值顺序
     email = str(email or "").strip() or None
     progress: dict = {}
+    instance: dict = {}
     password = ""
 
     try:
@@ -906,6 +938,7 @@ def run_ant_registration(
             full_name=name or None,
             age=_age_from_birthday(birthday),
             progress=progress,
+            instance=instance,
         )
 
         codex_result = _codex_step(email, proxy)
@@ -961,6 +994,7 @@ def run_ant_registration(
                 release_email(email, status="disabled", note=str(exc)[:200])
         except Exception:
             pass
+        _discard_instance_if_no_account(instance, email)
         return {"success": False, "email": email, "network_traffic": None,
                 "error": f"EmailAlreadyRegistered: {exc}"}
     except EmailHasUnknown2FA as exc:
@@ -972,6 +1006,7 @@ def run_ant_registration(
                               note=f"废弃：{str(exc)[:180]}")
         except Exception:
             pass
+        _discard_instance_if_no_account(instance, email)
         return {"success": False, "email": email, "network_traffic": None,
                 "error": f"EmailHasUnknown2FA: {exc}"}
     except AccountCreationRejected as exc:
@@ -982,6 +1017,7 @@ def run_ant_registration(
                 release_email(email, status="available", note=f"Ant注册失败: {str(exc)[:180]}")
         except Exception:
             pass
+        _discard_instance_if_no_account(instance, email)
         return {"success": False, "email": email, "network_traffic": None,
                 "error": f"AccountCreationRejected: {exc}"}
     except RegistrationAdvanced as exc:
@@ -1016,7 +1052,8 @@ def run_ant_registration(
         except Exception:
             pass
         if not advanced:
-            # 已建号的失败沿用 RegistrationAdvanced 前缀，调用方（任务页/自动化脚本）
+            _discard_instance_if_no_account(instance, email)
+        # 已建号的失败沿用 RegistrationAdvanced 前缀，调用方（任务页/自动化脚本）
         # 据此就知道这个邮箱不能当「未消耗」处理
         prefix = "RegistrationAdvanced" if advanced else type(exc).__name__
         return {"success": False, "email": email, "network_traffic": None,

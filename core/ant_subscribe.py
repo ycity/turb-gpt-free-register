@@ -1234,7 +1234,7 @@ def cmd_drive(account_id: int) -> int:
         if attach:
             try:
                 opened = ant.open_profile(attach)
-                opened.created_by_run = True      # 一次性实例：收尾按"本轮创建"处理
+                opened.created_by_run = True      # 收尾按"本轮创建"走 cleanup_profile，删不删跟全局开关
             except Exception as exc:  # noqa: BLE001
                 log("ant", f"attach 实例 {attach[:8]} 失败：{type(exc).__name__}: {str(exc)[:120]}")
                 return fail("attach 实例失败")
@@ -1477,8 +1477,14 @@ def cmd_drive(account_id: int) -> int:
                                 success=success)
             try:
                 if plan == "delete":
-                    ant.cleanup_profile(opened)
-                    log("cleanup", "实例已清理")
+                    if attach:
+                        # attach 的实例不是本轮建的：收尾沿用全局开关（保留策略下只停不删）
+                        ant.cleanup_profile(opened)
+                        log("cleanup", f"attach 实例已停止：profile={opened.profile_id}")
+                    else:
+                        # 本轮临时建的 auto- 实例是一次性的，和全局的"保留实例"开关无关
+                        ant.delete_profile(opened.profile_id)
+                        log("cleanup", "临时实例已删除")
                 elif plan == "stop":
                     ant.stop_profile(opened.profile_id)
                     log("cleanup", f"失败现场保留（stop 未 delete）："

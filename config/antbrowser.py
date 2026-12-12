@@ -46,9 +46,14 @@ ANT_PROFILE_ID: str = env_str("ANT_PROFILE_ID", "")
 # 若账号已绑定 profileId，由调用方显式传入，不走这里的自动创建）。
 ANT_ONE_PROFILE_PER_ACCOUNT: bool = env_str("ANT_ONE_PROFILE_PER_ACCOUNT", "True").lower() in ("1", "true", "yes", "on")
 
-# 任务结束清理
+# 任务结束清理。实例是账号的资产：注册时建的实例（名=邮箱）要留给后续登录/换绑复用，
+# 也是在 Ant UI 里对号的凭据，所以默认只停窗、不删除（2026-12-12 用户定）。
 ANT_KEEP_BROWSER_OPEN: bool = env_str("ANT_KEEP_BROWSER_OPEN", "False").lower() in ("1", "true", "yes", "on")
-ANT_DELETE_PROFILE_AFTER_RUN: bool = env_str("ANT_DELETE_PROFILE_AFTER_RUN", "True").lower() in ("1", "true", "yes", "on")
+ANT_DELETE_PROFILE_AFTER_RUN: bool = env_str("ANT_DELETE_PROFILE_AFTER_RUN", "False").lower() in ("1", "true", "yes", "on")
+
+# 账号的后续操作（登录桥、换绑页）复用它已有的实例：先认库里的 ant_browser.profile_id，
+# 实例没了再按实例名（=邮箱）找，都没有才新建。关掉则每次操作都新建。
+ANT_REUSE_ACCOUNT_PROFILE: bool = env_str("ANT_REUSE_ACCOUNT_PROFILE", "True").lower() in ("1", "true", "yes", "on")
 
 # 注册出口来源（Ant 驱动，没显式传代理时生效）：
 #   pool       只用代理池（PROXY_POOL，去掉 ANT_PROXY_EXCLUDE）—— 2026-12-12 之前的行为

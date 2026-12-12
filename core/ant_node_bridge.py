@@ -151,11 +151,45 @@ def default_otp_waiter(email: str, email_source: str | None = None, *, max_wait:
     return _wait
 
 
+def _account_profile_id(client: AntBrowserClient, email: str | None) -> str | None:
+    """回查账号在节点上已有的实例，返回 profileId；没有返回 None。
+
+    先认库里的 extra_json.ant_browser.profile_id（注册时存的），实例已经不在了再按
+    实例名（约定=邮箱）找——老号和导入的号没存过 ID，但只要给它们建过实例就能认回来。
+    只读不写库；查不到、开关关着、任何异常都返回 None，调用方照常新建。
+    """
+    email = str(email or "").strip()
+    if not email or not bool(getattr(_ant_cfg, "ANT_REUSE_ACCOUNT_PROFILE", True)):
+        return None
+    try:
+        stored = ""
+        try:
+            from core import db
+
+            extra = (db.get_account_by_email(email) or {}).get("extra_json")
+            if isinstance(extra, str) and extra.strip():
+                extra = json.loads(extra)
+            stored = str(((extra or {}) if isinstance(extra, dict) else {})
+                         .get("ant_browser", {}).get("profile_id") or "").strip()
+        except Exception as exc:  # noqa: BLE001 - 库里查不到就去按名字找
+            logger.debug("[Ant桥] 回查 %s 存的实例 ID 失败：%s", email, exc)
+        if stored and client.get_profile(stored):
+            return stored
+        return client.find_profile_by_name(email)
+    except Exception as exc:  # noqa: BLE001 - 复用只是锦上添花，不能拖垮主流程
+        logger.warning("[Ant桥] 回查 %s 已有实例失败（改为新建）：%s", email, str(exc)[:160])
+        return None
+
+
 @contextmanager
-def _ant_page(proxy_url: str | None, email: str | None = None, *, temp: bool = False):
+def _ant_page(proxy_url: str | None, email: str | None = None, *, fresh: bool = False,
+              temp: bool = False):
     """打开节点实例 + Playwright 连接，yield (page, context, opened)。
 
-    退出时关闭页面并清理本轮创建的实例。串行锁保证统一 CDP 入口不互踩。
+    退出时关闭页面；本轮新建的实例按配置决定删不删，复用打开的只停不删。
+    串行锁保证统一 CDP 入口不互踩。
+    fresh=True（注册）：总是新建实例——新号还没有实例，同一个邮箱之前失败留下的现场
+    也不接着用。fresh=False（登录桥、换绑页）：先复用该账号已有的实例，没有才新建。
     proxy_url 为空时从代理池取一个：节点裸 IP 被 OpenAI 边缘封禁，直连必挂；
     且浏览器与后续协议请求必须同 IP（CF cookie 连续性）。
     temp=True：一次性临时实例——不传代理就是节点直连，用完即删，名字不带邮箱。给"从节点的 IP
@@ -177,7 +211,12 @@ def _ant_page(proxy_url: str | None, email: str | None = None, *, temp: bool = F
         ctx = None
         browser = None
         try:
-            opened = client.open_profile(proxy_url=proxy_url, email=None if temp else email)
+            reuse_pid = None if (fresh or temp) else _account_profile_id(client, email)
+            if reuse_pid:
+                opened = client.open_profile(reuse_pid, proxy_url=proxy_url)
+                logger.info("[Ant桥] 复用 %s 已有的实例：%s", email, reuse_pid)
+            else:
+                opened = client.open_profile(proxy_url=proxy_url, email=None if temp else email)
             cdp = opened.cdp_url or opened.direct_debug_url
             browser = pw.chromium.connect_over_cdp(cdp, timeout=30000)
             ctx = browser.contexts[0] if browser.contexts else browser.new_context()
@@ -762,6 +801,10 @@ def _feed_login_otp(page, email: str, otp_waiter) -> bool:
 def _ant_login_once(email: str, proxy: str | None, otp_waiter,
                     email_source: str | None, attempt: int) -> tuple[list[dict], dict]:
     with _ant_page(proxy, email=email) as (page, ctx, opened):
+        if getattr(opened, "reused", False) is True:
+            # 复用的实例里可能还留着注册/上次登录的会话：不清掉，打开登录页会直接落到
+            # 已登录页，下面等邮箱输入框只会等到超时。只清 cookie，本地存储（设备标识）留着。
+            ctx.clear_cookies()
         page.goto("https://auth.openai.com/log-in", timeout=60000, wait_until="domcontentloaded")
         time.sleep(4)
         deadline = time.time() + _LOGIN_TIMEOUT

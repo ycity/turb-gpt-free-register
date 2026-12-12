@@ -307,7 +307,7 @@ class FlowProgressTest(unittest.TestCase):
             return "a:使用密码继续"
 
         @contextlib.contextmanager
-        def fake_ant_page(proxy_url, email=None):
+        def fake_ant_page(proxy_url, email=None, **kw):
             yield page, object(), mock.Mock(profile_id="p1")
 
         ctx = contextlib.ExitStack()
@@ -717,7 +717,7 @@ class FlowHarness:
         self._ctx = ctx = contextlib.ExitStack()
 
         @contextlib.contextmanager
-        def fake_ant_page(proxy_url, email=None):
+        def fake_ant_page(proxy_url, email=None, **kw):
             yield page, object(), mock.Mock(profile_id="p1")
 
         ctx.enter_context(mock.patch.object(bridge, "_ant_page", fake_ant_page))
@@ -1259,7 +1259,7 @@ class LoginHarness:
         self._ctx = ctx = contextlib.ExitStack()
 
         @contextlib.contextmanager
-        def fake_ant_page(proxy_url, email=None):
+        def fake_ant_page(proxy_url, email=None, **kw):
             yield page, object(), mock.Mock(profile_id="p1")
 
         ctx.enter_context(mock.patch.object(nb, "_ant_page", fake_ant_page))

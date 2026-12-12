@@ -8,9 +8,10 @@
 - LaunchServer 只绑 127.0.0.1；远程（生产服务器）必须经 SSH 隧道访问。
 - 统一 CDP 入口 = LaunchServer 端口本身（非 /api 路径反代到活动实例调试端口）；
   directDebugUrl = 实例独立调试端口，多实例并行时直连更稳。
-- 一号一实例（ANT_ONE_PROFILE_PER_ACCOUNT=True）：每轮自动建实例，用完按配置清理。
+- 一号一实例（ANT_ONE_PROFILE_PER_ACCOUNT=True）：每轮自动建实例（名=邮箱）；
+  实例是账号的资产，默认只停窗不删除，留给后续登录/换绑复用（2026-12-12 用户定）。
 - 高敏操作必须复用注册时的 profile（指纹延续）：调用方显式传 profile_id，
-  传了就不再自动创建。
+  传了就不再自动创建；复用打开的实例永远不会被 cleanup 删除。
 """
 from __future__ import annotations
 
@@ -58,6 +59,7 @@ class AntOpenResult:
     launch_code: str = ""
     pid: int = 0
     created_by_run: bool = False
+    reused: bool = False         # 打开的是账号已有的实例（不是本轮新建），cleanup 永不删除
 
 
 def _mask_proxy(proxy_url: str) -> str:
@@ -209,6 +211,23 @@ class AntBrowserClient:
             return payload.get("profile") or payload
         return None
 
+    def find_profile_by_name(self, name: str) -> str | None:
+        """按实例名找实例（实例名约定=账号邮箱），返回最早创建的那个的 profileId。
+
+        同名可以有多个（注册失败留下的现场 + 重试成功的那个）：没有库里的 ID 可认时，
+        最早的那个就是第一次给这个邮箱建的实例。没有返回 None。
+        """
+        key = str(name or "").strip().lower()
+        if not key:
+            return None
+        hits = [it for it in self.list_profiles()
+                if not it.get("deletedAt")
+                and str(it.get("profileName") or "").strip().lower() == key]
+        if not hits:
+            return None
+        hits.sort(key=lambda it: str(it.get("createdAt") or ""))
+        return str(hits[0].get("profileId") or "").strip() or None
+
     def create_profile(self, *, name: str | None = None, proxy_url: str | None = None,
                        tags: list[str] | None = None, launch_args: list[str] | None = None) -> str:
         # 实例命名约定（2026-11-20 用户定）：账号实例直接用邮箱名，
@@ -316,9 +335,10 @@ class AntBrowserClient:
             pid, created_by_run, body["timeoutMs"], start_urls or "-",
         )
         result = self.request("POST", "/api/runtime/session", json_body=body, timeout=max(60, body["timeoutMs"] // 1000 + 30))
-        return self._build_open_result(pid, result, created_by_run)
+        return self._build_open_result(pid, result, created_by_run, reused=bool(explicit and not created_by_run))
 
-    def _build_open_result(self, profile_id: str, payload: dict, created_by_run: bool) -> AntOpenResult:
+    def _build_open_result(self, profile_id: str, payload: dict, created_by_run: bool,
+                           reused: bool = False) -> AntOpenResult:
         debug_port = int(payload.get("debugPort") or 0)
         cdp_url = str(payload.get("cdpUrl") or "").strip() or None
         direct = str(payload.get("directDebugUrl") or "").strip() or None
@@ -341,6 +361,7 @@ class AntBrowserClient:
             launch_code=str(payload.get("launchCode") or ""),
             pid=int(payload.get("pid") or 0),
             created_by_run=created_by_run,
+            reused=reused,
         )
 
     def status_profile(self, profile_id: str) -> dict:
@@ -361,10 +382,11 @@ class AntBrowserClient:
         return self.request("GET", "/api/runtime/active")
 
     def cleanup_profile(self, opened: AntOpenResult | None) -> None:
-        """任务结束清理：关窗；本轮创建的实例按配置删除。
+        """任务结束清理：关窗；本轮新建的实例按配置决定删不删。
 
         一号一实例 + 高敏操作场景下，账号绑定 profile 的延续由调用方管理：
-        只有 created_by_run=True 的实例才会被删除。
+        只有 created_by_run=True 的实例才可能被删除；复用打开的（reused=True）
+        永远不删——它是账号自己的实例，与 ANT_DELETE_PROFILE_AFTER_RUN 无关。
         """
         if not opened or not opened.profile_id:
             return
@@ -373,8 +395,9 @@ class AntBrowserClient:
             logger.info("[Ant] ANT_KEEP_BROWSER_OPEN=True，保留实例现场：%s", opened.profile_id)
             return
         self.stop_profile(opened.profile_id, raise_on_error=False)
-        if (
-            bool(getattr(_cfg, "ANT_DELETE_PROFILE_AFTER_RUN", True))
-            and opened.created_by_run
-        ):
+        if not opened.created_by_run:
+            return
+        if bool(getattr(_cfg, "ANT_DELETE_PROFILE_AFTER_RUN", False)):
             self.delete_profile(opened.profile_id)
+        else:
+            logger.info("[Ant] 实例已停止并保留：%s", opened.profile_id)
