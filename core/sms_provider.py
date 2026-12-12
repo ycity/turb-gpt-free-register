@@ -77,16 +77,20 @@ def _wait_pending_cancels(timeout: float = 150.0) -> None:
 atexit.register(_wait_pending_cancels)
 
 
-def _spawn_cancel(activation_id: str) -> None:
+def _spawn_cancel(activation_id: str, *, target=None, args=None, name: str | None = None) -> None:
     """派一个后台取消线程，并登记到 _PENDING_CANCELS 供退出时等待。"""
-    def _run():
+    fn = target or _do_cancel_sync
+    fn_args = (activation_id, _http) if args is None else args
+
+    def _run(*run_args):
         try:
-            _do_cancel_sync(activation_id, _http)
+            fn(*run_args)
         finally:
             with _PENDING_LOCK:
                 _PENDING_CANCELS.discard(threading.current_thread())
 
-    t = threading.Thread(target=_run, name=f"sms-cancel-{activation_id}",
+    t = threading.Thread(target=_run, args=fn_args,
+                         name=name or f"sms-cancel-{activation_id}",
                          daemon=True)
     with _PENDING_LOCK:
         _PENDING_CANCELS.add(t)
@@ -1087,8 +1091,12 @@ def cancel(activation_id: str, http: CurlSession | None = None, background: bool
         args = (activation_id, _cfg.TIGER_SMS_API_BASE, _cfg.TIGER_SMS_API_KEY)
         if background:
             logger.info("[Tiger SMS] 已提交后台取消 id=%s", activation_id)
-            threading.Thread(target=_cancel_tiger_sync, args=args,
-                             name=f"tiger-cancel-{activation_id}", daemon=True).start()
+            _spawn_cancel(
+                activation_id,
+                target=_cancel_tiger_sync,
+                args=args,
+                name=f"tiger-cancel-{activation_id}",
+            )
         else:
             _cancel_tiger_sync(*args)
         return

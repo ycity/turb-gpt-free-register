@@ -225,7 +225,7 @@ class UiTabTest(unittest.TestCase):
             encoding="utf-8")
 
     def test_tab_registered_in_order(self):
-        self.assertIn("'SMSBower', 'HeroSMS', 'H 接码'", self.html)
+        self.assertIn("'SMSBower', 'HeroSMS', 'Tiger SMS', 'H 接码'", self.html)
 
     def test_keys_routed_to_tab(self):
         self.assertIn("key.startsWith('HEROSMS_')", self.html)

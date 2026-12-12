@@ -117,9 +117,8 @@ class CliWiringTest(unittest.TestCase):
         src = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
         seg = src[src.index("totp_secret = setup_2fa"):]
         seg = seg[:seg.index("阶段 7.5")]
-        self.assertIn("token_out=refreshed", seg)
-        self.assertIn("access_token = new_token", seg)
-        self.assertIn("finally:", seg)
+        self.assertIn("_latest_authenticated_session", seg)
+        self.assertIn("session_info, access_token = refreshed", seg)
 
 
 if __name__ == "__main__":
