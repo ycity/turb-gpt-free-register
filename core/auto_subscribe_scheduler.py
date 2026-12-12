@@ -108,6 +108,23 @@ def _is_risk_block(message: str) -> bool:
     return any(hint in low for hint in _RISK_BLOCK_HINTS)
 
 
+#: 支付点了"付款"之后才失败的文案——卡已经交给 Stripe/OpenAI，这一次提交没成。
+#: 填卡之前就倒下的（等不到 Stripe 表单、登录失败、等确认超时未提交）和卡无关，
+#: 不算：2026-12-09 20:00 #347 就是因为出口连不上 Stripe 表单失败，卡本身没事。
+_SUBMIT_FAIL_HINTS = (
+    "提交后页面报错",                # not approved、发卡行拒付等
+    "提交后页面长时间停在处理中",
+    "自动打码失败",                  # 点了付款之后弹 hCaptcha、自动打码没过
+    "人机验证",                      # 连续 3 轮没过 / 远程交互没开启
+    "优惠码在确认支付时被拒",         # This offer can't be applied
+)
+
+
+def _is_submit_failure(message: str) -> bool:
+    low = str(message or "").lower()
+    return any(hint.lower() in low for hint in _SUBMIT_FAIL_HINTS)
+
+
 def _risk_block_limit() -> int:
     """同一小时最多容忍几次风控拦截；<= 0 表示不熔断。"""
     try:
@@ -285,6 +302,116 @@ def _ant_subscribe_running() -> bool:
     return False
 
 
+# ---- 资金轮级前置闸门 ----
+#
+# 2026-12-09 16:00 / 18:00 事故：VCC 账户余额掉到 7.28 USD，不够划一次 20 USD
+# 的充值，没被隔离的 31 张卡最高只有 17.87。每个候选照旧领码、验出口、提链，
+# 最后才在 ensure_funds 倒在"余额不足"上：15 分钟一轮、每轮 3 个号，两个槽
+# 25 次白登录、白提链（零扣款，码都退回了）。钱够不够和候选无关，换号不可能
+# 成功，所以在碰任何号之前先看一眼。
+_FUNDS_LAST: dict = {}
+
+
+def _card_tail(mask) -> str:
+    """卡号掩码的后四位；黑名单、避让名单都按它认卡。"""
+    return "".join(ch for ch in str(mask or "") if ch.isdigit())[-4:]
+
+
+def _funds_shortage(client=None, cfg=None) -> dict | None:
+    """这一轮有没有钱可用：付不起返回说明，够用或判不出来返回 None。
+
+    判法和 ensure_funds 保持一致，免得闸门放行了、充值时又倒下：黑名单和
+    隔离名单之外、ACTIVE 的卡里，要么有一张卡内余额 >= 本次约需（不用充值），
+    要么账户余额够给其中一张充一次（充值额的整数倍）。
+    VCC 没配凭据（本地跑测试）或账户余额查不到时不拦，候选级的 ensure_funds 兜底。
+    """
+    from core.vcc_funds import _recharge_amount, required_usd
+    from core.vcc_client import build_client_from_config
+
+    if cfg is None:
+        cfg = _vcc_cfg()
+    need = required_usd(cfg)
+    if need <= 0:
+        return None
+    if client is None:
+        has_cred = (str(getattr(cfg, "VCC_API_KEY", "") or "").strip()
+                    or str(getattr(cfg, "VCC_CRED_FILE", "") or "").strip())
+        if not has_cred:
+            return None
+        client = build_client_from_config()
+
+    blacklist = _card_blacklist()
+    best_card = 0.0
+    usable = 0
+    for c in client.list_cards(page_size=100) or []:
+        if str(c.get("cardStatus") or "").upper() != "ACTIVE":
+            continue
+        tail = _card_tail(c.get("cardNoMask"))
+        if tail and tail in blacklist:
+            continue
+        usable += 1
+        best_card = max(best_card, _card_balance(c))
+    if best_card >= need:
+        return None                # 有卡不用充值就付得起
+    info = {"need": need, "best_card_balance": round(best_card, 2), "usable_cards": usable}
+    if usable <= 0:
+        return dict(info, reason="no_card")
+    if not bool(getattr(cfg, "VCC_AUTO_RECHARGE", True)):
+        return dict(info, reason="no_recharge")
+    top_up = float(getattr(cfg, "VCC_RECHARGE_AMOUNT", 20.0) or 20.0)
+    amount = _recharge_amount(best_card, need, top_up)
+    acct_bal = _query_account_balance(client)
+    if acct_bal is None:
+        return None                # 查不到账户余额：不拦，候选级的 ensure_funds 兜底
+    if acct_bal >= amount:
+        return None                # 账户够给余额最高的那张卡充一次
+    return dict(info, reason="short", account_balance=round(acct_bal, 2), recharge=amount)
+
+
+def _funds_message(info: dict) -> str:
+    need, best = info.get("need"), info.get("best_card_balance")
+    if info.get("reason") == "no_card":
+        return "没有可用的 VCC 卡（都在黑名单/隔离名单里或不是 ACTIVE）"
+    if info.get("reason") == "no_recharge":
+        return "未开自动充值，可用卡里余额最高 %.2f USD，不够本次约需 %.2f USD" % (best, need)
+    return ("账户可用余额 %.2f USD 不够给卡充值 %.2f USD（可用卡里余额最高 %.2f USD，"
+            "本次约需 %.2f USD）。请先给 VCC 账户充值，或把卡内余额退回账户"
+            % (info.get("account_balance"), info.get("recharge"), best, need))
+
+
+def _note_funds(info: dict | None, reason: str) -> None:
+    global _FUNDS_LAST
+    with _LOCK:
+        _FUNDS_LAST = {"ok": info is None, "at": _now_sgt().isoformat(timespec="seconds"),
+                       "detail": dict(info or {}), "reason": reason}
+
+
+# ---- 本小时提交阶段失败过的卡：换候选时先避开 ----
+#
+# 2026-12-08 22:26 卡尾 1588 第一次被拦：22:1x 它给 #359 提交后打码超时，10 分钟
+# 后的下一轮随机又抽到它给 #360，提交即 not approved，卡里 19.48 USD 压死。12-06
+# 烧掉的三张（8477、8367、7134）也都是"刚失败、马上再用"的顺序；而隔几小时
+# 再用没事（0111、2309 都是失败后隔天一次过）。机制不明，但同一小时里不重用
+# 刚提交失败的卡没有坏处。换小时自动清空。
+# 只记提交阶段的失败（_is_submit_failure）：填卡之前就倒下的和卡无关。
+_HOT_CARDS: dict[str, set[str]] = {}      # 计划小时 -> 这个小时里提交阶段失败过的卡尾
+
+
+def _note_hot_card(slot: str, card_mask: str) -> None:
+    tail = _card_tail(card_mask)
+    if not tail:
+        return
+    with _LOCK:
+        _HOT_CARDS.setdefault(slot, set()).add(tail)
+        for stale in [k for k in _HOT_CARDS if k != slot]:
+            _HOT_CARDS.pop(stale, None)      # 只留当前小时
+
+
+def _hot_cards(slot: str) -> set[str]:
+    with _LOCK:
+        return set(_HOT_CARDS.get(slot) or ())
+
+
 def run_once(*, force: bool = False) -> dict:
     """执行一次检查；满足条件就给一个账号发起订阅。
 
@@ -357,6 +484,26 @@ def run_once(*, force: bool = False) -> dict:
     except Exception:  # noqa: BLE001 - 闸门自身故障不能卡死订阅
         logger.warning("[自动订阅] 优惠码轮级闸门异常，跳过检查", exc_info=True)
 
+    # ---- 资金轮级前置闸门：这一轮付不起就整轮不碰号 ----
+    #
+    # 和上面的优惠码闸门同一个位置、同一个口径：按 15 分钟重试间隔复查，
+    # 充值后不用等下个整点。闸门自身出问题（VCC 接口查询失败）照旧放行。
+    try:
+        shortage = _funds_shortage()
+    except Exception:  # noqa: BLE001 - 闸门自身故障不能卡死订阅
+        shortage = None
+        logger.warning("[自动订阅] 资金轮级闸门异常，跳过检查", exc_info=True)
+    if shortage is not None:
+        reason = _funds_message(shortage) + "（轮级前置闸门）"
+        _note_funds(shortage, reason)
+        if not force:
+            from core import db
+            db.set_meta(_ATTEMPT_KEY, str(time.time()))
+        logger.error("[自动订阅] %s，本轮跳过、不碰任何候选（充值后 %.0f 分钟内自动恢复）",
+                     reason, float(_cfg("AUTO_SUBSCRIBE_RETRY_INTERVAL_MIN", 15) or 0))
+        return {"ok": False, "acted": False, "reason": reason, "tried": []}
+    _note_funds(None, "")
+
     # 按顺序逐个尝试：遇到死号就标记为废号并换下一个，其余错误直接停。
     #
     # 旧逻辑只试 cands[0]，失败就放弃且立刻占用整点。#104 那种"token 被吊销
@@ -402,6 +549,8 @@ def run_once(*, force: bool = False) -> dict:
                            "（第 1 单排除卡尾 %s）", rid, exclude_tail or "-")
 
     env_fail_streak = 0
+    # 本小时提交阶段失败过的卡：换候选时先避开（名单跨轮保留，换小时清空）
+    hot = _hot_cards(slot)
     for idx, acc in enumerate(ordered):
         acc_id = int(acc.get("id") or 0)
         email = str(acc.get("email") or "")
@@ -410,11 +559,22 @@ def run_once(*, force: bool = False) -> dict:
                        acc_id, email, len(ordered), idx + 1)
         try:
             # 待重订账号是本轮第一单：选卡排除上轮静默拒付的那张卡
+            # （避让名单有内容才传，保持 start_subscription 的老调用方式不变）
+            extra = {"avoid_card_tails": set(hot)} if hot else {}
             res = start_subscription(acc_id,
-                                     exclude_card_tail=exclude_tail if idx == 0 else "")
+                                     exclude_card_tail=exclude_tail if idx == 0 else "",
+                                     **extra)
         except Exception as exc:  # noqa: BLE001
             logger.exception("[自动订阅] 发起失败：账号 #%s", acc_id)
             res = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+
+        # 提交阶段失败的卡（点了付款之后才倒下），这个小时里不再给别的号用
+        if not res.get("ok") and res.get("card_failed"):
+            tail = _card_tail(res.get("card"))
+            if tail and tail not in hot:
+                hot.add(tail)
+                _note_hot_card(slot, tail)
+                logger.info("[自动订阅] 卡尾 %s 刚提交失败，本小时换候选时先避开", tail)
 
         message = str(res.get("message") or res.get("error") or "")
         tried.append({"account_id": acc_id, "email": email, "ok": bool(res.get("ok")),
@@ -1354,11 +1514,14 @@ def _verified_proxies_in_country(candidates, want_cc: str) -> list[str]:
     return out
 
 
-def start_subscription(account_id: int, *, exclude_card_tail: str = "") -> dict:
+def start_subscription(account_id: int, *, exclude_card_tail: str = "",
+                       avoid_card_tails=()) -> dict:
     """给一个账号走完整订阅流程。
 
     exclude_card_tail：选卡时排除的卡号后四位。静默拒付重订时传入上轮
     失败的卡尾，避免同一张坏卡连坑两轮。
+    avoid_card_tails：这个小时里刚提交失败的卡尾，选卡时先避开。
+    和上面那个不同，这是软避让——避开之后一张卡都不剩才退回去照常选。
 
     步骤和人在界面上点「订阅Team」一致：
       0. 先从池里领优惠码（前置闸门：没码直接失败，不烧任何流程）
@@ -1451,8 +1614,10 @@ def start_subscription(account_id: int, *, exclude_card_tail: str = "") -> dict:
     client = build_client_from_config()
     need = required_usd(cfg)
     blacklist = _card_blacklist()
+    avoid = {str(t)[-4:] for t in (avoid_card_tails or ()) if str(t)}
     usable = []
     skipped_black = []
+    skipped_hot = []
     for c in client.list_cards(page_size=100) or []:
         if str(c.get("cardStatus") or "").upper() != "ACTIVE":
             continue
@@ -1464,10 +1629,23 @@ def start_subscription(account_id: int, *, exclude_card_tail: str = "") -> dict:
         if exclude_card_tail and tail == exclude_card_tail:
             logger.info("[自动订阅] 卡尾 %s 上轮静默拒付，本轮重订排除", tail)
             continue
+        if tail in avoid:
+            skipped_hot.append(c)
+            continue
         usable.append(c)
     if skipped_black:
         logger.info("[自动订阅] 黑名单跳过 %d 张卡：%s",
                     len(skipped_black), ",".join(sorted(set(skipped_black))))
+    if skipped_hot:
+        hot_tails = ",".join(sorted({_card_tail(c.get("cardNoMask")) for c in skipped_hot}))
+        if usable:
+            logger.info("[自动订阅] 本小时刚提交失败的卡先避开：%s", hot_tails)
+        else:
+            # 避开之后一张不剩：总比没卡强，退回去照常选
+            logger.warning("[自动订阅] 除本小时刚提交失败的卡（%s）外没有别的可用卡，退回照常选",
+                           hot_tails)
+            usable = skipped_hot
+            skipped_hot = []
     if not usable:
         _release_promo("没有可用的 VCC 卡")
         return {"ok": False,
@@ -1648,8 +1826,11 @@ def start_subscription(account_id: int, *, exclude_card_tail: str = "") -> dict:
     # 风控拦截是卡级的（被拦过的卡此后再没通过过）：把这张卡隔离起来，
     # 同一轮里换号重试时选卡就不再用它。
     record_card_block(card_mask, reason)
+    # card_failed：这张卡在提交阶段走到了失败（点了付款之后才倒下）。调度器据此
+    # 把它记进"本小时避让名单"，换下一个候选时不再用（见 _note_hot_card）。
+    # 填卡之前就失败的（等不到 Stripe 表单之类）和卡无关，不记。
     return {"ok": False, "session_id": getattr(sess, "sid", ""),
-            "card": card_mask, "seats": seats,
+            "card": card_mask, "seats": seats, "card_failed": _is_submit_failure(reason),
             "error": "支付会话失败（卡 %s）：%s" % (card_mask, reason)}
 
 
@@ -1706,6 +1887,9 @@ def status() -> dict:
                    "attempts": pending[2]} if pending else None),
         "rotate_2fa": _rotate_2fa_status(),
         "low_balance_threshold_usd": _low_balance_threshold(),
+        # 最近一次资金闸门的结果（随每轮检查刷新，不额外查 VCC）和本小时的避让名单
+        "funds_gate": dict(_FUNDS_LAST),
+        "hot_cards": sorted(_hot_cards(_slot_id(_now_sgt()))),
         "running": _THREAD is not None and _THREAD.is_alive(),
         "last_action": last,
     }
