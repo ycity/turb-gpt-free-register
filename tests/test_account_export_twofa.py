@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import json
 import unittest
 from unittest.mock import Mock, patch
 
@@ -18,11 +19,12 @@ class _CircuitSession:
 
 
 class _Response:
-    def __init__(self, status, payload=None, headers=None, text=""):
+    def __init__(self, status, payload=None, headers=None, text="", url=""):
         self.status_code = status
         self.payload = payload if payload is not None else {}
         self.headers = headers or {}
         self.text = text
+        self.url = url
 
     def json(self):
         return self.payload
@@ -280,6 +282,115 @@ class AccountExportTwofaTests(unittest.TestCase):
                 )
 
         self.assertEqual(session.reset_count, 1)
+
+
+class _LandingSession(_CircuitSession):
+    """_exchange_new_token 用的会话替身：GET / POST 按顺序返回预设响应，并记下请求。"""
+
+    def __init__(self, get_responses, post_responses=()):
+        super().__init__()
+        self.get_responses = iter(get_responses)
+        self.post_responses = iter(post_responses)
+        self.calls = []
+        self._default_workspace_id = None
+
+    def get_auth_navigate_headers(self, **_kwargs):
+        return {}
+
+    def get_auth_headers(self, **_kwargs):
+        return {}
+
+    def get(self, url, **kwargs):
+        self.calls.append(("GET", url, kwargs))
+        return next(self.get_responses)
+
+    def post(self, url, **kwargs):
+        self.calls.append(("POST", url, kwargs))
+        return next(self.post_responses)
+
+
+WORKSPACE_PAGE = "https://auth.openai.com/workspace?auth_page=abc"
+# 选择页 HTML 里只有导航 / 请求 id，没有工作区 id（2026-12-12 #280 实测）
+WORKSPACE_HTML = ('<script>"navigationId":"b8928bd3-4734-4b9f-a788-9bf6fa55743a",'
+                  '"initialRouteId":"WORKSPACE_SELECTION"</script>')
+PAID_WS = "2a6cecdc-beea-457c-93fd-4387a4d3462f"
+CONTINUE = "https://auth.openai.com/authorize/continue?x=0"
+
+
+class WorkspaceSelectionTests(unittest.TestCase):
+    """已开通 Team 的号重认证后停在 workspace 选择页（2026-12-12 #280）。"""
+
+    @staticmethod
+    def _no_sentinel():
+        return patch("core.openai_auth.request_sentinel_token", side_effect=RuntimeError("no sentinel in tests"))
+
+    def test_team_landing_submits_paid_workspace_then_follows_redirect(self):
+        session = _LandingSession(
+            [_Response(200, url=WORKSPACE_PAGE, text=WORKSPACE_HTML),
+             _Response(200, url="https://chatgpt.com/")],
+            [_Response(302, headers={"location": "/authorize/continue?x=1"})])
+        with patch.object(account_export, "fetch_session", return_value={"accessToken": "new-token"}) as fetch, \
+             self._no_sentinel():
+            token = account_export._exchange_new_token(session, CONTINUE, workspace_id=PAID_WS)
+        self.assertEqual(token, "new-token")
+        method, url, kwargs = session.calls[1]
+        self.assertEqual((method, url), ("POST", "https://auth.openai.com/api/accounts/workspace/select"))
+        self.assertEqual(json.loads(kwargs["data"]), {"workspace_id": PAID_WS})    # 不是 HTML 里的 UUID
+        self.assertEqual(session.calls[2][:2], ("GET", "https://auth.openai.com/authorize/continue?x=1"))
+        fetch.assert_called_once_with(session)
+
+    def test_without_any_workspace_id_it_raises_instead_of_guessing_from_html(self):
+        session = _LandingSession([_Response(200, url=WORKSPACE_PAGE, text=WORKSPACE_HTML)])
+        with patch("core.codex_oauth._get_workspace_id",
+                   side_effect=RuntimeError("找不到 oai-client-auth-session cookie")), \
+             patch.object(account_export, "fetch_session") as fetch:
+            with self.assertRaisesRegex(RuntimeError, "取不到 workspace_id"):
+                account_export._exchange_new_token(session, CONTINUE)
+        self.assertEqual([call[0] for call in session.calls], ["GET"])     # 没拿页面里的 UUID 去试
+        fetch.assert_not_called()
+
+    def test_rejected_selection_reports_status_and_body(self):
+        session = _LandingSession([_Response(200, url=WORKSPACE_PAGE)],
+                                  [_Response(403, text='{"error":"forbidden"}')])
+        with self._no_sentinel(), patch.object(account_export, "fetch_session") as fetch:
+            with self.assertRaisesRegex(RuntimeError, "status=403") as caught:
+                account_export._exchange_new_token(session, CONTINUE, workspace_id=PAID_WS)
+        self.assertIn("forbidden", str(caught.exception))
+        fetch.assert_not_called()
+
+    def test_falls_back_to_session_default_workspace(self):
+        session = _LandingSession(
+            [_Response(200, url=WORKSPACE_PAGE, text=WORKSPACE_HTML),
+             _Response(200, url="https://chatgpt.com/")],
+            [_Response(200, payload={"next": "/authorize/continue?x=2"})])
+        session._default_workspace_id = "11111111-1111-1111-1111-111111111111"
+        with patch("core.codex_oauth._get_workspace_id", side_effect=RuntimeError("no cookie")), \
+             self._no_sentinel(), \
+             patch.object(account_export, "fetch_session", return_value={"accessToken": "new-token"}):
+            account_export._exchange_new_token(session, CONTINUE)
+        self.assertEqual(json.loads(session.calls[1][2]["data"]),
+                         {"workspace_id": "11111111-1111-1111-1111-111111111111"})
+
+    def test_personal_account_landing_never_selects(self):
+        session = _LandingSession([_Response(200, url="https://chatgpt.com/")])
+        with patch.object(account_export, "fetch_session", return_value={"accessToken": "new-token"}):
+            self.assertEqual(account_export._exchange_new_token(session, CONTINUE, workspace_id=PAID_WS), "new-token")
+        self.assertEqual([call[0] for call in session.calls], ["GET"])
+
+    def test_setup_2fa_forwards_workspace_id(self):
+        session = _OtpSession([_Response(200, {"continue_url": "https://chatgpt.com/callback"})])
+        with patch.object(account_export, "_trigger_reauth_with_retry", return_value="auth-url"), \
+             patch.object(account_export, "_follow_reauth_with_retry"), \
+             patch("core.openai_auth.send_email_otp"), \
+             patch.object(account_export, "human_delay"), \
+             patch.object(account_export, "_exchange_new_token", return_value="token") as exchange, \
+             patch.object(account_export, "_enroll_totp", return_value=("secret", "session")), \
+             patch.object(account_export, "_activate_totp"):
+            self.assertEqual(
+                account_export.setup_2fa(session, "a@example.test", otp_code="012345", workspace_id=PAID_WS),
+                "secret")
+        exchange.assert_called_once()
+        self.assertEqual(exchange.call_args.kwargs.get("workspace_id"), PAID_WS)
 
 
 if __name__ == "__main__":

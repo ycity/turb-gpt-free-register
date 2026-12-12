@@ -595,11 +595,71 @@ def _validate_reauth_otp(session: BrowserSession, code: str) -> str:
     return continue_url
 
 
-def _exchange_new_token(session: BrowserSession, continue_url: str) -> str:
+def _select_workspace_or_raise(session: BrowserSession, final_url: str, workspace_id: str = "") -> None:
+    """落在 workspace 选择页（已开通 Team 的账号重认证后会这样）：选中工作区并跟随回调。
+
+    workspace_id 优先用调用方传进来的——账号库里的 paid_workspace_account_id 最可靠。
+    2026-12-12 #280 的教训：ChatGPT 登录链路不下发 oai-client-auth-session cookie，
+    选择页的 HTML 里也只有导航 / 请求 id。以前从 HTML 抓第一个 UUID 当工作区 id 提交，
+    被拒后不吭声地往下走，最后在 fetch_session 报"未拿到 accessToken，登录态可能
+    未建立"——真正的原因（提交的是页面里的随机 UUID、或是被风控拒了）全丢了。
+    """
+    ws_id = str(workspace_id or "").strip() or None
+    if not ws_id:
+        try:
+            from core.codex_oauth import _get_workspace_id
+            ws_id = _get_workspace_id(session)
+        except Exception:  # noqa: BLE001 - 这条链路常常没有那个 cookie，换下一种取法
+            pass
+    if not ws_id:
+        ws_id = getattr(session, "_default_workspace_id", None)
+    if not ws_id:
+        raise RuntimeError("停在 Workspace 选择页但取不到 workspace_id（账号库里没有 "
+                           "paid_workspace_account_id）：%s" % final_url[:100])
+
+    logger.info("[2FA] 检测到 Workspace 选择页 (%s)，选择 workspace_id=%s 继续回调...", final_url[:80], ws_id)
+    post_headers = session.get_auth_headers(referer=final_url)
+    try:
+        from core.openai_auth import build_sentinel_header, request_sentinel_token
+        sentinel_resp = request_sentinel_token(session, "authorize_continue")
+        sh, soh = build_sentinel_header(session, sentinel_resp, "authorize_continue")
+        if sh:
+            post_headers["openai-sentinel-token"] = sh
+        if soh:
+            post_headers["openai-sentinel-so-token"] = soh
+    except Exception:  # noqa: BLE001 - sentinel 失败也先试一把
+        pass
+    post_resp = session.post(
+        "https://auth.openai.com/api/accounts/workspace/select",
+        headers=post_headers,
+        data=json.dumps({"workspace_id": ws_id}),
+        allow_redirects=False,
+    )
+    next_u = post_resp.headers.get("location") or post_resp.headers.get("Location")
+    if not next_u:
+        try:
+            p_data = post_resp.json()
+            next_u = (p_data.get("continue_url") or p_data.get("redirect_url")
+                      or p_data.get("url") or p_data.get("location") or p_data.get("next"))
+        except Exception:  # noqa: BLE001
+            next_u = None
+    if not next_u:
+        raise RuntimeError("Workspace 选择没通过（workspace_id=%s…）：%s，响应 %s" % (
+            ws_id[:8], response_summary(post_resp),
+            str(getattr(post_resp, "text", "") or "").strip()[:160]))
+    if next_u.startswith("/"):
+        next_u = "https://auth.openai.com" + next_u
+    logger.info("[2FA] Workspace 选择成功，继续跟随回调: %s", next_u[:120])
+    callback = session.get(next_u, headers=session.get_auth_navigate_headers(referer=final_url), allow_redirects=True)
+    logger.info("[2FA] Workspace 回调最终落点: %s", str(getattr(callback, "url", "") or "")[:140])
+
+
+def _exchange_new_token(session: BrowserSession, continue_url: str, workspace_id: str = "") -> str:
     """
     步骤5: 跟随 continue_url 完成回调，再次拉 /api/auth/session 拿到新 accessToken
     （此时 token 内嵌的 pwd_auth_time 是新鲜的，2FA enroll 才会接受）。
-    若重认证返回的是 Workspace 选择页（如已开通 Team 账号的 /workspace），先自动跟随选中第一个 workspace。
+    若重认证返回的是 Workspace 选择页（已开通 Team 的账号会这样），先选中工作区再回调；
+    workspace_id 传账号库里的 paid_workspace_account_id。
     """
     headers = session.get_auth_navigate_headers(referer="https://auth.openai.com/email-verification")
     logger.info("[2FA] 跟随 continue_url (%s)，刷新 session-token cookie...", continue_url[:100])
@@ -608,57 +668,9 @@ def _exchange_new_token(session: BrowserSession, continue_url: str) -> str:
     final_url = str(getattr(callback, "url", "") or "")
     logger.info("[2FA] continue_url 最终落点: %s", final_url[:140])
 
-    # 如果落点仍在 auth.openai.com（例如 Team 账号的 /workspace 选择页），自动完成 workspace/select 回调
+    # 个人号直接落到 chatgpt.com；还停在 auth.openai.com 就是 Team 号的 /workspace 选择页
     if "chatgpt.com" not in final_url and "auth.openai.com" in final_url:
-        import re as _re
-        from core.openai_auth import build_sentinel_header, request_sentinel_token
-        html = callback.text or ""
-        ws_id = None
-        try:
-            from core.codex_oauth import _get_workspace_id
-            ws_id = _get_workspace_id(session)
-        except Exception:
-            pass
-        if not ws_id:
-            # 从页面或已有缓存提取 UUID
-            ws_match = _re.search(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", html)
-            if ws_match:
-                ws_id = ws_match.group(1)
-        if not ws_id:
-            # 从当前 session 预热过的 /accounts/check 或 token_claims 提取 account_id
-            ws_id = getattr(session, "_default_workspace_id", None)
-        if ws_id:
-            logger.info("[2FA] 检测到 Workspace 选择页 (%s)，自动选择 workspace_id=%s 继续回调...", final_url[:80], ws_id)
-            post_headers = session.get_auth_headers(referer=final_url)
-            try:
-                sentinel_resp = request_sentinel_token(session, "authorize_continue")
-                sh, soh = build_sentinel_header(session, sentinel_resp, "authorize_continue")
-                if sh:
-                    post_headers["openai-sentinel-token"] = sh
-                if soh:
-                    post_headers["openai-sentinel-so-token"] = soh
-            except Exception:
-                pass
-            post_resp = session.post(
-                "https://auth.openai.com/api/accounts/workspace/select",
-                headers=post_headers,
-                data=json.dumps({"workspace_id": ws_id}),
-                allow_redirects=False,
-            )
-            next_u = post_resp.headers.get("location") or post_resp.headers.get("Location")
-            if not next_u:
-                try:
-                    p_data = post_resp.json()
-                    next_u = p_data.get("continue_url") or p_data.get("redirect_url") or p_data.get("url") or p_data.get("location")
-                except Exception:
-                    next_u = None
-            if next_u:
-                if next_u.startswith("/"):
-                    next_u = "https://auth.openai.com" + next_u
-                logger.info("[2FA] Workspace 选择成功，继续跟随回调: %s", next_u[:120])
-                callback = session.get(next_u, headers=session.get_auth_navigate_headers(referer=final_url), allow_redirects=True)
-                final_url = str(getattr(callback, "url", "") or "")
-                logger.info("[2FA] Workspace 回调最终落点: %s", final_url[:140])
+        _select_workspace_or_raise(session, final_url, workspace_id)
 
     # 拿新的 accessToken
     last_err = None
@@ -844,6 +856,7 @@ def setup_2fa(
     access_token: str | None = None,
     on_challenge=None,
     token_out: dict | None = None,
+    workspace_id: str = "",
     *,
     prefer_inline: bool = False,
 ) -> str:
@@ -864,6 +877,8 @@ def setup_2fa(
         token_out: 可选的回传容器。重认证会作废调用方手里的旧 accessToken，
             本流程换到的新 token 会写进 token_out["access_token"]，调用方
             必须用它覆盖存档，否则存下来的就是一个已经失效的 token。
+        workspace_id: 已开通 Team 的账号重认证后会停在 workspace 选择页，
+            传账号库里的 paid_workspace_account_id；个人号不需要。
 
     Returns:
         TOTP secret（Base32 字符串），可直接用于 pyotp.TOTP() 生成 6 位动态码
@@ -998,7 +1013,7 @@ def setup_2fa(
     logger.info("[2FA] 邮箱重认证 OTP 验证通过")
     human_delay("api")
     logger.info("[2FA] 正在交换新 token...")
-    new_token = _exchange_new_token(session, continue_url)
+    new_token = _exchange_new_token(session, continue_url, workspace_id=workspace_id)
     logger.info("[2FA] 已拿到新 token")
     # 重认证已经作废了调用方手里的旧 token，必须尽早回传：即便后面 enroll
     # 或 activate 失败，存档里的旧 token 也已经不能用了，调用方需要拿新的

@@ -103,6 +103,14 @@ class ServiceWiringTest(unittest.TestCase):
     def test_passes_token_out(self):
         self.assertIn("token_out=refreshed", self._src())
 
+    def test_passes_paid_workspace_id(self):
+        """已开通 Team 的号重认证后停在 workspace 选择页，要带上库里存的付费工作区 id。"""
+        src = self._src()
+        seg = src[src.index("secret = setup_2fa("):]
+        seg = seg[:seg.index(")\n")]
+        self.assertIn("workspace_id=paid_workspace", seg)
+        self.assertIn('"paid_workspace_account_id"', src)
+
 
 class CliWiringTest(unittest.TestCase):
     def test_main_overwrites_access_token(self):

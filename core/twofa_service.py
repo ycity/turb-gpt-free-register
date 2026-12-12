@@ -290,11 +290,17 @@ def _run_twofa(
             return replacement
 
         prefer_inline = _restore_registration_enrollment(session, account_id, email, access_token)
+        # 已开通 Team 的号重认证后会停在 workspace 选择页，要带上库里存的付费工作区 id
+        try:
+            paid_workspace = str((db.get_account(int(account_id)) or {}).get("paid_workspace_account_id") or "")
+        except Exception:  # noqa: BLE001 - 读不到就让流程自己想办法取
+            paid_workspace = ""
         # 重认证会作废传进来的旧 token，不论 2FA 成败都要把新 token 写回去。
         refreshed: dict = {}
         try:
             secret = setup_2fa(session, email, access_token=access_token,
                                on_challenge=_switch_proxy, token_out=refreshed,
+                               workspace_id=paid_workspace,
                                prefer_inline=prefer_inline)
         finally:
             _persist_refreshed_token(account_id, email, refreshed)
